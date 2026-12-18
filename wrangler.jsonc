@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "do-agent-platform",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "AGENT_SESSION", "class_name": "AgentSession" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentSession"] }],
+  "vars": {
+    "LLM_PROVIDER": "mock",
+    "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+    "OPENAI_MODEL": "gpt-4o-mini",
+    "APPROVAL_TIMEOUT_SECONDS": "300",
+    "ALLOW_DEV_TOKENS": "true"
+  },
+  "observability": { "enabled": true }
+}

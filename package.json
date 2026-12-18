@@ -1,0 +1,35 @@
+{
+  "name": "do-agent-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal agent framework on Cloudflare Workers + Durable Objects: streaming, tool calling, human-in-the-loop approval, alarms, MCP, delegation tokens, PII redaction and evals.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval": "tsx evals/run.ts",
+    "token": "tsx scripts/token.ts",
+    "check": "npm run typecheck && npm test && npm run eval"
+  },
+  "dependencies": {
+    "@cfworker/json-schema": "^4.1.9",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}
