@@ -7,6 +7,7 @@
   "durable_objects": {
     "bindings": [{ "name": "AGENT_SESSION", "class_name": "AgentSession" }]
   },
+  "services": [{ "binding": "SELF", "service": "do-agent-platform" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentSession"] }],
   "vars": {
     "LLM_PROVIDER": "mock",

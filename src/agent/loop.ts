@@ -1,0 +1,205 @@
+import type { AuditDecision, AuditSink } from "../auth/audit";
+import { hasScope, type Principal } from "../auth/token";
+import type { ChatMessage, LLMProvider, ToolCall } from "../llm/types";
+import { toSpec, type Tool, type ToolContext } from "../tools/types";
+import type { AgentStore, PendingApproval } from "./store";
+
+export type AgentEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "tool_call"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "tool_result"; id: string; name: string; content: string; isError: boolean }
+  | { type: "approval_request"; id: string; tool: string; input: Record<string, unknown>; expiresAt: number }
+  | { type: "approval_resolved"; id: string; decision: ApprovalDecision }
+  | { type: "done"; content: string }
+  | { type: "error"; message: string };
+
+export type ApprovalDecision = "approved" | "rejected" | "timeout";
+
+export type RunOutcome =
+  | { status: "done"; content: string }
+  | { status: "awaiting_approval"; pending: PendingApproval }
+  | { status: "max_steps" };
+
+export interface AgentDeps {
+  /** Should already be wrapped with `withPiiRedaction`; the loop itself is PII-agnostic. */
+  provider: LLMProvider;
+  tools: readonly Tool[];
+  store: AgentStore;
+  audit: AuditSink;
+  emit: (event: AgentEvent) => void;
+  system: string;
+  approvalTimeoutMs: number;
+  /** Applied to tool arguments before they are written to the audit log. */
+  redact: (text: string) => string;
+  maxSteps?: number;
+  now?: () => number;
+}
+
+export class ApprovalError extends Error {
+  override readonly name = "ApprovalError";
+}
+
+/**
+ * The agent loop: model call -> tool calls -> model call ... until the model stops calling tools.
+ * State is written to the store after every step, so a run can pause for approval (or the DO can be evicted)
+ * and resume later from exactly where it stopped.
+ */
+export class AgentRunner {
+  private readonly now: () => number;
+  constructor(private readonly deps: AgentDeps) {
+    this.now = deps.now ?? Date.now;
+  }
+
+  async sendUserMessage(text: string, ctx: ToolContext): Promise<RunOutcome> {
+    if (this.deps.store.pending()) throw new ApprovalError("an approval is pending; approve or reject it first");
+    this.repairDanglingToolCalls();
+    this.deps.store.append({ role: "user", content: text });
+    return this.loop(ctx);
+  }
+
+  async resolveApproval(id: string, decision: ApprovalDecision, ctx: ToolContext): Promise<RunOutcome> {
+    const pending = this.deps.store.pending();
+    if (!pending || pending.id !== id) throw new ApprovalError(`no pending approval with id ${id}`);
+    if (decision !== "timeout" && ctx.principal.userId !== pending.principal.userId) {
+      throw new ApprovalError("only the user the agent is acting for can resolve this approval");
+    }
+    this.deps.store.setPending(null);
+    this.deps.emit({ type: "approval_resolved", id, decision });
+
+    const call = pending.toolCall;
+    const tool = this.deps.tools.find((t) => t.name === call.name);
+    if (decision === "approved" && tool) {
+      await this.execute(tool, call, ctx, "approved");
+    } else {
+      const reason = decision === "timeout" ? "approval timed out" : "rejected by the user";
+      this.auditCall(ctx.principal, call, tool?.scope ?? null, decision === "timeout" ? "timeout" : "rejected", reason);
+      this.addResult(call, `Tool call not executed: ${reason}.`, true);
+    }
+
+    if (decision === "timeout") {
+      // Nobody is present to approve further calls and the token may have expired: skip the rest of the batch.
+      for (const rest of pending.remaining) this.addResult(rest, "Tool call skipped: an earlier approval timed out.", true);
+    } else {
+      const paused = await this.processToolCalls(pending.remaining, ctx);
+      if (paused) return paused;
+    }
+    return this.loop(ctx);
+  }
+
+  private async loop(ctx: ToolContext): Promise<RunOutcome> {
+    const { provider, store, emit } = this.deps;
+    const visible = this.deps.tools.filter((t) => hasScope(ctx.principal, t.scope));
+    for (let step = 0; step < (this.deps.maxSteps ?? 8); step++) {
+      const response = await provider.chat(
+        { system: this.deps.system, messages: store.messages(), tools: visible.map(toSpec) },
+        (text) => emit({ type: "text_delta", text }),
+      );
+      store.append({
+        role: "assistant",
+        content: response.content,
+        ...(response.toolCalls.length && { toolCalls: response.toolCalls }),
+      });
+      if (response.toolCalls.length === 0) {
+        emit({ type: "done", content: response.content });
+        return { status: "done", content: response.content };
+      }
+      const paused = await this.processToolCalls(response.toolCalls, ctx);
+      if (paused) return paused;
+    }
+    emit({ type: "error", message: "stopped: too many steps" });
+    return { status: "max_steps" };
+  }
+
+  /** Runs calls in order; returns an outcome only if it had to pause for approval. */
+  private async processToolCalls(calls: ToolCall[], ctx: ToolContext): Promise<RunOutcome | null> {
+    for (const [i, call] of calls.entries()) {
+      this.deps.emit({ type: "tool_call", id: call.id, name: call.name, input: call.input });
+      const tool = this.deps.tools.find((t) => t.name === call.name);
+      if (!tool) {
+        this.auditCall(ctx.principal, call, null, "denied", "unknown tool");
+        this.addResult(call, `Unknown tool "${call.name}".`, true);
+        continue;
+      }
+      const denial = this.authorize(tool, ctx.principal);
+      if (denial) {
+        this.auditCall(ctx.principal, call, tool.scope ?? null, "denied", denial);
+        this.addResult(call, `Forbidden: ${denial}.`, true);
+        continue;
+      }
+      if (tool.requiresApproval) {
+        const now = this.now();
+        const pending: PendingApproval = {
+          id: call.id,
+          toolCall: call,
+          remaining: calls.slice(i + 1),
+          requestedAt: now,
+          expiresAt: now + this.deps.approvalTimeoutMs,
+          principal: ctx.principal,
+        };
+        this.deps.store.setPending(pending);
+        this.auditCall(ctx.principal, call, tool.scope ?? null, "pending", "awaiting human approval");
+        this.deps.emit({ type: "approval_request", id: call.id, tool: call.name, input: call.input, expiresAt: pending.expiresAt });
+        return { status: "awaiting_approval", pending };
+      }
+      await this.execute(tool, call, ctx, "allowed");
+    }
+    return null;
+  }
+
+  private authorize(tool: Tool, principal: Principal): string | null {
+    if (principal.expiresAt <= this.now()) return "delegation token expired";
+    if (!hasScope(principal, tool.scope)) return `token lacks scope "${tool.scope}"`;
+    return null;
+  }
+
+  private async execute(tool: Tool, call: ToolCall, ctx: ToolContext, decision: AuditDecision): Promise<void> {
+    // Re-check at execution time: an approval may arrive with a different (or expired) token than the request.
+    const denial = this.authorize(tool, ctx.principal);
+    if (denial) {
+      this.auditCall(ctx.principal, call, tool.scope ?? null, "denied", denial);
+      this.addResult(call, `Forbidden: ${denial}.`, true);
+      return;
+    }
+    try {
+      const result = await tool.execute(call.input, ctx);
+      this.auditCall(ctx.principal, call, tool.scope ?? null, result.isError ? "error" : decision);
+      this.addResult(call, result.content, result.isError ?? false);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.auditCall(ctx.principal, call, tool.scope ?? null, "error", message);
+      this.addResult(call, `Tool failed: ${message}`, true);
+    }
+  }
+
+  private addResult(call: ToolCall, content: string, isError: boolean): void {
+    const msg: ChatMessage = { role: "tool", toolCallId: call.id, name: call.name, content, ...(isError && { isError }) };
+    this.deps.store.append(msg);
+    this.deps.emit({ type: "tool_result", id: call.id, name: call.name, content, isError });
+  }
+
+  private auditCall(p: Principal, call: ToolCall, scope: string | null, decision: AuditDecision, detail?: string): void {
+    this.deps.audit.record({
+      ts: this.now(),
+      actor: p.actor,
+      onBehalfOf: p.userId,
+      tokenId: p.tokenId,
+      tool: call.name,
+      scope,
+      decision,
+      args: this.deps.redact(JSON.stringify(call.input)),
+      ...(detail && { detail }),
+    });
+  }
+
+  /** If the DO died mid-run, close out tool calls that never got a result so the history stays valid for the model. */
+  private repairDanglingToolCalls(): void {
+    const messages = this.deps.store.messages();
+    const answered = new Set(messages.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])));
+    for (const m of messages) {
+      if (m.role !== "assistant") continue;
+      for (const c of m.toolCalls ?? []) {
+        if (!answered.has(c.id)) this.addResult(c, "Tool call interrupted before completion.", true);
+      }
+    }
+  }
+}
