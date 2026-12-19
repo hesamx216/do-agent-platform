@@ -18,8 +18,8 @@ export interface McpClientOptions {
 
 /**
  * Connects to an MCP server as a client and adapts its tools to the agent's `Tool` interface.
- * Scope and approval policy come from the server's `_meta`; any tool not explicitly read-only requires approval
- * (side effects are opt-out, not opt-in).
+ * Scope and approval policy come from the server's `_meta`. Tools without a declared scope require `mcp:<name>`,
+ * and any tool not explicitly read-only requires approval (side effects are opt-out, not opt-in).
  */
 export async function connectMcp(opts: McpClientOptions): Promise<McpConnection> {
   const transport = new StreamableHTTPClientTransport(new URL(opts.url), {
@@ -41,7 +41,8 @@ export async function connectMcp(opts: McpClientOptions): Promise<McpConnection>
         name: t.name,
         description: t.description ?? "",
         inputSchema: t.inputSchema,
-        ...(typeof scope === "string" && { scope }),
+        // Default-deny: a tool without declared scope metadata needs an explicit per-tool scope.
+        scope: typeof scope === "string" ? scope : `mcp:${t.name}`,
         requiresApproval: meta[META_APPROVAL] === true || t.annotations?.readOnlyHint !== true,
         source: "mcp",
         async execute(input) {

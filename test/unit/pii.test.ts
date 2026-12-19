@@ -17,6 +17,9 @@ describe("PiiVault.redact", () => {
     ["Pay to DK50 0040 0440 1162 43 today", "Pay to [IBAN_1] today"],
     ["Pay to DK5000400440116243", "Pay to [IBAN_1]"],
     ["GB82 WEST 1234 5698 7654 32 is the account", "[IBAN_1] is the account"],
+    ["lowercase dk50 0040 0440 1162 43 too", "lowercase [IBAN_1] too"],
+    ["ref CPR-010190-1234", "ref CPR-[CPR_1]"],
+    ["call +45 22 33 44 55-ext", "call [PHONE_1]-ext"],
   ])("redacts %j", (input, expected) => {
     expect(new PiiVault().redact(input)).toBe(expected);
   });
@@ -81,6 +84,11 @@ describe("PiiVault.restore", () => {
     expect(r).toEqual({ to: ["[EMAIL_1]"], n: 3, meta: { phone: "[PHONE_1]" } });
     expect(v.restoreDeep(r)).toEqual({ to: ["jane@acme.dk"], n: 3, meta: { phone: "22345678" } });
   });
+
+  it("redacts object keys too", () => {
+    const v = new PiiVault();
+    expect(v.redactDeep({ "jane@acme.dk": { ok: true } })).toEqual({ "[EMAIL_1]": { ok: true } });
+  });
 });
 
 describe("createStreamRestorer", () => {
@@ -120,7 +128,7 @@ describe("withPiiRedaction middleware", () => {
     const res = await withPiiRedaction(inner, vault).chat(
       {
         system: "Operator phone +45 99 88 77 66",
-        tools: [],
+        tools: [{ name: "send", description: "Escalate to boss@acme.dk", inputSchema: { examples: ["ceo@acme.dk"] } }],
         messages: [
           { role: "user", content: "Email jane@acme.dk, CPR 010190-1234" },
           { role: "assistant", content: "", toolCalls: [{ id: "t0", name: "x", input: { iban: "DK5000400440116243" } }] },
@@ -131,7 +139,7 @@ describe("withPiiRedaction middleware", () => {
     );
 
     const wire = JSON.stringify(seen);
-    for (const pii of ["jane@acme.dk", "010190-1234", "DK5000400440116243", "99 88 77 66"]) {
+    for (const pii of ["jane@acme.dk", "010190-1234", "DK5000400440116243", "99 88 77 66", "boss@acme.dk", "ceo@acme.dk"]) {
       expect(wire).not.toContain(pii);
     }
     expect(wire).toContain("[EMAIL_1]");

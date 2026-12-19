@@ -54,7 +54,10 @@ async function devToken(request: Request, env: Env): Promise<Response> {
   if (typeof body.userId !== "string" || typeof body.sessionId !== "string" || !Array.isArray(body.scopes)) {
     return new Response('expected {"userId", "sessionId", "scopes": string[], "ttlSeconds"?}', { status: 400 });
   }
-  const ttlSeconds = typeof body.ttlSeconds === "number" ? Math.min(body.ttlSeconds, MAX_TTL_SECONDS) : 300;
+  if (body.ttlSeconds !== undefined && (typeof body.ttlSeconds !== "number" || !(body.ttlSeconds >= 1))) {
+    return new Response("ttlSeconds must be a number >= 1", { status: 400 });
+  }
+  const ttlSeconds = Math.min(Math.floor(body.ttlSeconds ?? 300), MAX_TTL_SECONDS);
   const token = await issueToken(env.JWT_SECRET, {
     userId: body.userId,
     actor: `agent:${body.sessionId}`,

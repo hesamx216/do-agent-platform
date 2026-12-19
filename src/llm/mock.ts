@@ -8,7 +8,6 @@ import type { ChatRequest, ChatResponse, LLMProvider, ToolCall } from "./types";
  */
 export class MockProvider implements LLMProvider {
   readonly name = "mock";
-  private seq = 0;
 
   async chat(request: ChatRequest, onText?: (delta: string) => void): Promise<ChatResponse> {
     const last = request.messages[request.messages.length - 1];
@@ -39,7 +38,7 @@ export class MockProvider implements LLMProvider {
     const t = text.toLowerCase();
     const calls: ToolCall[] = [];
     const call = (name: string, input: Record<string, unknown>): void => {
-      calls.push({ id: `mock_${++this.seq}`, name, input });
+      calls.push({ id: `mock_${crypto.randomUUID().slice(0, 8)}`, name, input });
     };
     const invoiceIds = [...new Set((text.match(/\bINV-\d+\b/gi) ?? []).map((s) => s.toUpperCase()))];
 

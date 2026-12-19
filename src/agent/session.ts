@@ -29,6 +29,7 @@ interface PublicPending {
 
 interface Attachment {
   token: string;
+  expiresAt: number;
 }
 
 export const SCHEDULE_SCOPE = "schedules:write";
@@ -55,17 +56,19 @@ export class AgentSession extends DurableObject<Env> {
     const sessionId = request.headers.get("X-Session-Id");
     const token = request.headers.get("X-Delegation-Token");
     if (!sessionId || !token) return new Response("bad request", { status: 400 });
-    this.store.setKv("session_id", sessionId);
 
     let principal: Principal;
     try {
-      principal = await this.authenticate(token);
+      const stored = this.store.getKv<string>("session_id");
+      if (stored !== null && stored !== sessionId) throw new TokenError("session id mismatch");
+      principal = await this.authenticate(token, sessionId);
+      if (stored === null) this.store.setKv("session_id", sessionId);
     } catch (err) {
       return new Response(err instanceof Error ? err.message : "unauthorized", { status: 403 });
     }
 
     const path = new URL(request.url).pathname.split("/").slice(3).join("/");
-    if (path === "ws") return this.acceptSocket(token);
+    if (path === "ws") return this.acceptSocket(token, principal);
     if (path === "audit" && request.method === "GET") return Response.json(this.store.audit());
     if (path === "history" && request.method === "GET") {
       return Response.json({ messages: this.store.messages(), pending: this.publicPending() });
@@ -75,27 +78,33 @@ export class AgentSession extends DurableObject<Env> {
       if (request.method === "POST") return this.createSchedule(request, principal);
     }
     const del = /^schedules\/([\w-]+)$/.exec(path);
-    if (del?.[1] && request.method === "DELETE") {
-      const ok = this.store.deleteSchedule(del[1]);
-      await this.armAlarm();
+    const scheduleId = del?.[1];
+    if (scheduleId && request.method === "DELETE") {
+      if (!principal.scopes.includes(SCHEDULE_SCOPE)) return new Response(`token lacks scope "${SCHEDULE_SCOPE}"`, { status: 403 });
+      const ok = await this.enqueue(async () => {
+        const deleted = this.store.deleteSchedule(scheduleId);
+        await this.armAlarm();
+        return deleted;
+      });
       return new Response(null, { status: ok ? 204 : 404 });
     }
     return new Response("not found", { status: 404 });
   }
 
-  /** Verifies the token and binds the session to the first user who uses it. */
-  private async authenticate(token: string): Promise<Principal> {
+  /** Verifies the token, checks it was minted for this session, and binds the session to its first user. */
+  private async authenticate(token: string, sessionId = this.sessionId()): Promise<Principal> {
     const principal = await verifyToken(this.env.JWT_SECRET, token);
+    if (principal.actor !== `agent:${sessionId}`) throw new TokenError("token was not issued for this agent session");
     const owner = this.store.getKv<string>("owner");
     if (owner === null) this.store.setKv("owner", principal.userId);
     else if (owner !== principal.userId) throw new TokenError("session belongs to another user");
     return principal;
   }
 
-  private acceptSocket(token: string): Response {
+  private acceptSocket(token: string, principal: Principal): Response {
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ token } satisfies Attachment);
+    server.serializeAttachment({ token, expiresAt: principal.expiresAt } satisfies Attachment);
     this.send(server, {
       type: "ready",
       sessionId: this.sessionId(),
@@ -129,8 +138,10 @@ export class AgentSession extends DurableObject<Env> {
       userId: principal.userId,
       scopes,
     };
-    this.store.upsertSchedule(schedule);
-    await this.armAlarm();
+    await this.enqueue(async () => {
+      this.store.upsertSchedule(schedule);
+      await this.armAlarm();
+    });
     return Response.json(schedule, { status: 201 });
   }
 
@@ -144,13 +155,14 @@ export class AgentSession extends DurableObject<Env> {
       return this.send(ws, { type: "error", message: err instanceof Error ? err.message : "bad message" });
     }
 
-    const attachment = ws.deserializeAttachment() as Attachment;
+    const attachment = ws.deserializeAttachment() as Attachment | null;
     try {
       if (msg.type === "auth") {
-        await this.authenticate(msg.token);
-        ws.serializeAttachment({ token: msg.token } satisfies Attachment);
+        const refreshed = await this.authenticate(msg.token);
+        ws.serializeAttachment({ token: msg.token, expiresAt: refreshed.expiresAt } satisfies Attachment);
         return;
       }
+      if (!attachment?.token) throw new TokenError("socket is not authenticated");
       const principal = await this.authenticate(attachment.token);
       const ctx: ToolContext = { principal, token: attachment.token };
       await this.enqueue(() =>
@@ -179,28 +191,45 @@ export class AgentSession extends DurableObject<Env> {
 
   // ---- Alarms: approval timeouts + scheduled runs ---------------------------------------------------------
 
+  /**
+   * Each due item is handled independently: one failing run (e.g. an LLM outage) is reported and does not block the
+   * others, and the alarm is always re-armed. Schedules advance before running, so a failed run is not retried in a
+   * loop; it simply runs again at its next slot.
+   */
   override async alarm(): Promise<void> {
     await this.enqueue(async () => {
-      const now = Date.now();
-      const pending = this.store.pending();
-      if (pending && pending.expiresAt <= now) {
-        // The approver is gone; continue with a scope-less token so the model can wrap up but call nothing.
-        const ctx = await this.mintContext(pending.principal.userId, [], `agent:${this.sessionId()}`);
-        await this.withAgent(ctx, (agent) => agent.resolveApproval(pending.id, "timeout", ctx));
-      }
-      for (const s of this.store.schedules()) {
-        if (s.nextRunAt > now) continue;
-        this.store.upsertSchedule({ ...s, nextRunAt: nextRun(s.spec, now) });
-        const ctx = await this.mintContext(s.userId, s.scopes, `agent:${this.sessionId()}/schedule:${s.id}`);
-        try {
-          await this.withAgent(ctx, (agent) => agent.sendUserMessage(s.prompt, ctx));
-        } catch (err) {
-          if (!(err instanceof ApprovalError)) throw err;
-          this.broadcast({ type: "warning", message: `scheduled run ${s.id} skipped: ${err.message}` });
+      try {
+        const pending = this.store.pending();
+        if (pending && pending.expiresAt <= Date.now()) {
+          await this.report("approval timeout", async () => {
+            // The approver is gone; the wrap-up turn gets a scope-less token and no tools.
+            const ctx = await this.mintContext(pending.principal.userId, [], `agent:${this.sessionId()}`);
+            await this.withAgent(ctx, (agent) => agent.resolveApproval(pending.id, "timeout", ctx));
+          });
         }
+        for (const s of this.store.schedules()) {
+          const now = Date.now();
+          if (s.nextRunAt > now) continue;
+          this.store.upsertSchedule({ ...s, nextRunAt: nextRun(s.spec, now) });
+          await this.report(`scheduled run ${s.id}`, async () => {
+            const ctx = await this.mintContext(s.userId, s.scopes, `agent:${this.sessionId()}/schedule:${s.id}`);
+            await this.withAgent(ctx, (agent) => agent.sendUserMessage(s.prompt, ctx));
+          });
+        }
+      } finally {
+        await this.armAlarm();
       }
     });
-    await this.armAlarm();
+  }
+
+  private async report(label: string, task: () => Promise<void>): Promise<void> {
+    try {
+      await task();
+    } catch (err) {
+      const message = `${label} failed: ${err instanceof Error ? err.message : String(err)}`;
+      if (!(err instanceof ApprovalError)) console.error(message);
+      this.broadcast({ type: "warning", message });
+    }
   }
 
   /** Scheduled runs act on a standing delegation: a fresh short-lived token, limited to the schedule's scopes. */
@@ -253,8 +282,13 @@ export class AgentSession extends DurableObject<Env> {
     return p && { id: p.id, tool: p.toolCall.name, input: p.toolCall.input, expiresAt: p.expiresAt };
   }
 
+  /** Only sockets whose delegation token is still valid receive live output (which can contain restored PII). */
   private broadcast(message: ServerMessage): void {
-    for (const ws of this.ctx.getWebSockets()) this.send(ws, message);
+    const now = Date.now();
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as Attachment | null;
+      if (attachment && attachment.expiresAt > now) this.send(ws, message);
+    }
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {

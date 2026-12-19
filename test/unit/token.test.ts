@@ -37,6 +37,18 @@ describe("delegation tokens", () => {
     await expect(verifyToken(SECRET, "garbage")).rejects.toBeInstanceOf(TokenError);
   });
 
+  it("rejects future-dated, malformed and actor-less tokens", async () => {
+    const yearAhead = Date.now() + 365 * 86_400_000;
+    const future = await issueToken(SECRET, { ...opts, now: yearAhead });
+    await expect(verifyToken(SECRET, future)).rejects.toThrow("future");
+
+    const [h, b] = (await issueToken(SECRET, opts)).split(".") as [string, string];
+    await expect(verifyToken(SECRET, `${h}.${b}.!!!`)).rejects.toBeInstanceOf(TokenError);
+    await expect(verifyToken(SECRET, `${h}.${btoa("null")}.sig`)).rejects.toThrow("malformed");
+    await expect(verifyToken(SECRET, await issueToken(SECRET, { ...opts, actor: "" }))).rejects.toThrow("actor");
+    await expect(issueToken(SECRET, { ...opts, ttlSeconds: 0 })).rejects.toThrow("positive");
+  });
+
   it("refuses short secrets", async () => {
     await expect(issueToken("short", opts)).rejects.toThrow("at least 32");
   });

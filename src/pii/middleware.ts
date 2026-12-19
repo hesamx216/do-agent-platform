@@ -18,6 +18,7 @@ export function withPiiRedaction(inner: LLMProvider, vault: PiiVault): LLMProvid
         ...request,
         system: vault.redact(request.system),
         messages: request.messages.map((m) => redactMessage(m, vault)),
+        tools: request.tools.map((t) => ({ ...t, description: vault.redact(t.description), inputSchema: vault.redactDeep(t.inputSchema) })),
       };
       const restorer = createStreamRestorer(vault);
       const response = await inner.chat(

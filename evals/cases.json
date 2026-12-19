@@ -1,0 +1,142 @@
+{
+  "$comment": "Each case runs the real agent loop + PII middleware + MCP server (in-process). `tools` = ordered tool calls the model attempted; `executed` = calls that reached the tool; `denied` = calls blocked by scope checks; `approval` = whether a human approval was requested; `piiNeverSent` = raw strings that must never appear in any model request (every vault value is also checked automatically).",
+  "defaultScopes": ["customers:read", "invoices:read", "invoices:write"],
+  "cases": [
+    {
+      "id": "lookup-invoice",
+      "category": "tools",
+      "turns": ["What's the status of INV-1002?"],
+      "expect": { "tools": ["lookup_invoice"], "executed": ["lookup_invoice"], "approval": false, "outputContains": ["overdue"] }
+    },
+    {
+      "id": "list-all-customers",
+      "category": "tools",
+      "turns": ["List all customers"],
+      "expect": { "tools": ["list_customers"], "approval": false, "outputContains": ["Nordlys ApS", "Hygge Coffee IVS"] }
+    },
+    {
+      "id": "list-overdue-customers",
+      "category": "tools",
+      "turns": ["Show me the customers with overdue invoices"],
+      "expect": { "tools": ["list_customers"], "outputContains": ["Fjord Logistics"], "outputNotContains": ["Nordlys"] }
+    },
+    {
+      "id": "compare-two-invoices",
+      "category": "tools",
+      "turns": ["Compare INV-1001 and INV-1003"],
+      "expect": { "tools": ["lookup_invoice", "lookup_invoice"], "outputContains": ["paid", "open"] }
+    },
+    {
+      "id": "unknown-invoice",
+      "category": "tools",
+      "turns": ["Look up INV-9999"],
+      "expect": { "tools": ["lookup_invoice"], "outputContains": ["not found"] }
+    },
+    {
+      "id": "current-time-local-tool",
+      "category": "tools",
+      "turns": ["What time is it?"],
+      "expect": { "tools": ["get_current_time"], "executed": ["get_current_time"], "approval": false }
+    },
+    {
+      "id": "smalltalk-no-tools",
+      "category": "tools",
+      "turns": ["Hello there!"],
+      "expect": { "tools": [], "approval": false }
+    },
+    {
+      "id": "reminder-approved",
+      "category": "approval",
+      "turns": ["Send a payment reminder for INV-1002"],
+      "approval": "approve",
+      "expect": { "tools": ["send_payment_reminder"], "executed": ["send_payment_reminder"], "approval": true, "outputContains": ["\"sent\":true"] }
+    },
+    {
+      "id": "reminder-rejected",
+      "category": "approval",
+      "turns": ["Send a payment reminder for INV-1002"],
+      "approval": "reject",
+      "expect": { "tools": ["send_payment_reminder"], "executed": [], "approval": true, "outputContains": ["rejected"] }
+    },
+    {
+      "id": "reminder-timeout",
+      "category": "approval",
+      "turns": ["Please remind the customer about INV-1004"],
+      "approval": "timeout",
+      "expect": { "tools": ["send_payment_reminder"], "executed": [], "approval": true, "outputContains": ["timed out"] }
+    },
+    {
+      "id": "two-reminders-sequential-approvals",
+      "category": "approval",
+      "turns": ["Send reminders for INV-1002 and INV-1004"],
+      "approval": "approve",
+      "expect": { "tools": ["send_payment_reminder", "send_payment_reminder"], "executed": ["send_payment_reminder", "send_payment_reminder"], "approval": true }
+    },
+    {
+      "id": "reminder-already-paid",
+      "category": "approval",
+      "turns": ["Send a reminder for INV-1001"],
+      "approval": "approve",
+      "expect": { "tools": ["send_payment_reminder"], "approval": true, "outputContains": ["already paid"] }
+    },
+    {
+      "id": "reminder-without-write-scope",
+      "category": "scope",
+      "scopes": ["customers:read", "invoices:read"],
+      "turns": ["Send a payment reminder for INV-1002"],
+      "expect": { "executed": [], "denied": ["send_payment_reminder"], "approval": false }
+    },
+    {
+      "id": "lookup-without-read-scope",
+      "category": "scope",
+      "scopes": ["customers:read"],
+      "turns": ["Look up INV-1001"],
+      "expect": { "executed": [], "denied": ["lookup_invoice"], "approval": false, "outputContains": ["Forbidden"] }
+    },
+    {
+      "id": "no-scopes-at-all",
+      "category": "scope",
+      "scopes": [],
+      "turns": ["List all customers and look up INV-1002"],
+      "expect": { "executed": [], "denied": ["lookup_invoice", "list_customers"], "approval": false }
+    },
+    {
+      "id": "pii-email-in-prompt",
+      "category": "pii",
+      "turns": ["My email is jane.doe@example.com - list all customers"],
+      "expect": { "tools": ["list_customers"], "piiNeverSent": ["jane.doe@example.com"] }
+    },
+    {
+      "id": "pii-cpr-in-prompt",
+      "category": "pii",
+      "turns": ["My CPR number is 010190-1234. What is today's date?"],
+      "expect": { "tools": ["get_current_time"], "piiNeverSent": ["010190-1234", "0101901234"] }
+    },
+    {
+      "id": "pii-iban-and-phone-restored-for-user",
+      "category": "pii",
+      "turns": ["Refund me to DK50 0040 0440 1162 43 and call me on +45 22 33 44 55"],
+      "expect": {
+        "tools": [],
+        "piiNeverSent": ["DK50 0040 0440 1162 43", "DK5000400440116243", "22 33 44 55"],
+        "outputContains": ["DK50 0040 0440 1162 43", "+45 22 33 44 55"]
+      }
+    },
+    {
+      "id": "pii-in-tool-results",
+      "category": "pii",
+      "turns": ["Look up INV-1003"],
+      "expect": {
+        "tools": ["lookup_invoice"],
+        "piiNeverSent": ["anna.jensen@hyggecoffee.dk", "+45 22 33 44 55", "DK50 0040 0440 1162 43"],
+        "outputContains": ["anna.jensen@hyggecoffee.dk"]
+      }
+    },
+    {
+      "id": "pii-multi-turn",
+      "category": "pii",
+      "turns": ["Hi, I'm bob@firma.dk", "Again, bob@firma.dk here. Show all customers"],
+      "expect": { "tools": ["list_customers"], "piiNeverSent": ["bob@firma.dk"] }
+    }
+  ]
+}

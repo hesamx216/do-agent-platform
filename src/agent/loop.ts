@@ -63,32 +63,43 @@ export class AgentRunner {
     if (decision !== "timeout" && ctx.principal.userId !== pending.principal.userId) {
       throw new ApprovalError("only the user the agent is acting for can resolve this approval");
     }
+    // Cleared before executing, deliberately: if the DO dies mid-call the approval is not replayed, so an approved
+    // side effect runs at most once. The interrupted call is closed out by repairDanglingToolCalls on the next turn.
     this.deps.store.setPending(null);
     this.deps.emit({ type: "approval_resolved", id, decision });
 
     const call = pending.toolCall;
     const tool = this.deps.tools.find((t) => t.name === call.name);
-    if (decision === "approved" && tool) {
-      await this.execute(tool, call, ctx, "approved");
+    if (decision === "approved") {
+      if (tool) await this.execute(tool, call, ctx, "approved");
+      else {
+        this.auditCall(ctx.principal, call, null, "error", "approved, but the tool is currently unavailable");
+        this.addResult(call, "Tool call approved but not executed: the tool is currently unavailable.", true);
+      }
+    } else if (decision === "rejected") {
+      this.auditCall(ctx.principal, call, tool?.scope ?? null, "rejected", "rejected by the user");
+      this.addResult(call, "Tool call not executed: rejected by the user.", true);
     } else {
-      const reason = decision === "timeout" ? "approval timed out" : "rejected by the user";
-      this.auditCall(ctx.principal, call, tool?.scope ?? null, decision === "timeout" ? "timeout" : "rejected", reason);
-      this.addResult(call, `Tool call not executed: ${reason}.`, true);
+      // Attribute the timeout to the principal that requested the call (e.g. a scheduled run), not the wrap-up token.
+      this.auditCall(pending.principal, call, tool?.scope ?? null, "timeout", "approval timed out");
+      this.addResult(call, "Tool call not executed: approval timed out.", true);
+      // Nobody is present to approve further calls and the token may have expired: skip the rest of the batch,
+      // and let the model explain what happened without any tools.
+      for (const rest of pending.remaining) {
+        this.auditCall(pending.principal, rest, null, "timeout", "skipped after an earlier approval timed out");
+        this.addResult(rest, "Tool call skipped: an earlier approval timed out.", true);
+      }
+      return this.loop(ctx, []);
     }
 
-    if (decision === "timeout") {
-      // Nobody is present to approve further calls and the token may have expired: skip the rest of the batch.
-      for (const rest of pending.remaining) this.addResult(rest, "Tool call skipped: an earlier approval timed out.", true);
-    } else {
-      const paused = await this.processToolCalls(pending.remaining, ctx);
-      if (paused) return paused;
-    }
+    const paused = await this.processToolCalls(pending.remaining, ctx, this.deps.tools);
+    if (paused) return paused;
     return this.loop(ctx);
   }
 
-  private async loop(ctx: ToolContext): Promise<RunOutcome> {
+  private async loop(ctx: ToolContext, tools: readonly Tool[] = this.deps.tools): Promise<RunOutcome> {
     const { provider, store, emit } = this.deps;
-    const visible = this.deps.tools.filter((t) => hasScope(ctx.principal, t.scope));
+    const visible = tools.filter((t) => hasScope(ctx.principal, t.scope));
     for (let step = 0; step < (this.deps.maxSteps ?? 8); step++) {
       const response = await provider.chat(
         { system: this.deps.system, messages: store.messages(), tools: visible.map(toSpec) },
@@ -103,7 +114,7 @@ export class AgentRunner {
         emit({ type: "done", content: response.content });
         return { status: "done", content: response.content };
       }
-      const paused = await this.processToolCalls(response.toolCalls, ctx);
+      const paused = await this.processToolCalls(response.toolCalls, ctx, tools);
       if (paused) return paused;
     }
     emit({ type: "error", message: "stopped: too many steps" });
@@ -111,10 +122,10 @@ export class AgentRunner {
   }
 
   /** Runs calls in order; returns an outcome only if it had to pause for approval. */
-  private async processToolCalls(calls: ToolCall[], ctx: ToolContext): Promise<RunOutcome | null> {
+  private async processToolCalls(calls: ToolCall[], ctx: ToolContext, tools: readonly Tool[]): Promise<RunOutcome | null> {
     for (const [i, call] of calls.entries()) {
       this.deps.emit({ type: "tool_call", id: call.id, name: call.name, input: call.input });
-      const tool = this.deps.tools.find((t) => t.name === call.name);
+      const tool = tools.find((t) => t.name === call.name);
       if (!tool) {
         this.auditCall(ctx.principal, call, null, "denied", "unknown tool");
         this.addResult(call, `Unknown tool "${call.name}".`, true);

@@ -55,6 +55,15 @@ describe("worker routing and auth", () => {
     expect((await get(alice)).status).toBe(200);
     expect((await get(mallory)).status).toBe(403);
   });
+
+  it("rejects a token refresh minted for another session", async () => {
+    const sid = newSession();
+    const c = await connect(sid, await token(sid));
+    await c.until("ready");
+    c.send({ type: "auth", token: await token("some-other-session") });
+    expect((await c.until("error")).message).toContain("not issued for this agent session");
+    c.ws.close();
+  });
 });
 
 describe("AgentSession durable object", () => {
@@ -188,6 +197,12 @@ describe("AgentSession durable object", () => {
 
     const [next] = (await (await exports.default.fetch(url, { headers: auth })).json()) as { nextRunAt: number }[];
     expect(next?.nextRunAt).toBeGreaterThan(Date.now());
+
+    const readOnly = await token(sid, ["customers:read"]);
+    const del = (t: string) =>
+      exports.default.fetch(`${url}/${schedule.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${t}` } });
+    expect((await del(readOnly)).status).toBe(403);
+    expect((await del(tok)).status).toBe(204);
   });
 });
 

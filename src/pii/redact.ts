@@ -33,7 +33,7 @@ function longestValidIbanPrefix(match: string): string | null {
   let compact = "";
   const ends: number[] = [];
   for (let i = 0; i < match.length; i++) {
-    const ch = match.charAt(i);
+    const ch = match.charAt(i).toUpperCase();
     if (ch === " ") continue;
     compact += ch;
     ends.push(i + 1);
@@ -60,14 +60,14 @@ const DETECTORS: Detector[] = [
   },
   {
     kind: "IBAN",
-    pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/g,
+    pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/gi,
     accept: longestValidIbanPrefix,
     normalize: (v) => v.replace(/\s/g, "").toUpperCase(),
   },
   {
     // Danish CPR: DDMMYY-SSSS (dash optional). Modulus-11 is not required since 2007, so only the date is validated.
     kind: "CPR",
-    pattern: /(?<![\d-])\d{6}[- ]?\d{4}(?![\d-])/g,
+    pattern: /(?<!\d)(?<!\d-)\d{6}[- ]?\d{4}(?!\d)(?!-\d)/g,
     accept: (m) => (isPlausibleCpr(m) ? m : null),
     normalize: digitsOnly,
   },
@@ -76,7 +76,7 @@ const DETECTORS: Detector[] = [
     // Danish subscriber numbers never start with 0 or 1; the digit-group lookarounds avoid matching inside longer runs.
     kind: "PHONE",
     pattern:
-      /(?<![\w+]|\d )(?:(?:\+|00)[1-9]\d{0,2}(?:[ .-]?\d){6,12}|[2-9]\d ?\d{2} ?\d{2} ?\d{2}|[2-9]\d{3} \d{4})(?![\w-]| \d)/g,
+      /(?<![\w+]|\d |\d-)(?:(?:\+|00)[1-9]\d{0,2}(?:[ .-]?\d){6,12}|[2-9]\d ?\d{2} ?\d{2} ?\d{2}|[2-9]\d{3} \d{4})(?!\w| \d|-\d)/g,
     normalize: digitsOnly,
   },
 ];
@@ -152,13 +152,13 @@ function mapStrings<T>(value: T, fn: (s: string) => string): T {
   if (Array.isArray(value)) return value.map((v: unknown) => mapStrings(v, fn)) as T;
   if (value && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, mapStrings(v, fn)]),
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [fn(k), mapStrings(v, fn)]),
     ) as T;
   }
   return value;
 }
 
-const MAX_PLACEHOLDER_LEN = 16;
+const MAX_PLACEHOLDER_LEN = 24;
 const PARTIAL_PLACEHOLDER = /^\[[A-Z]*(?:_\d*)?$/;
 
 /**

@@ -132,6 +132,30 @@ describe("AgentRunner", () => {
     }
   });
 
+  it("gives the model no tools after a timeout, and attributes the timeout to the requester", async () => {
+    const send = tool("send", { requiresApproval: true });
+    const free = tool("free");
+    const provider = scripted({ toolCalls: [{ id: "a", name: "send", input: {} }] }, { toolCalls: [{ id: "b", name: "free", input: {} }] });
+    const { agent, audit } = setup(provider, [send, free]);
+    await agent.sendUserMessage("go", ctx([]));
+    const wrapUp: ToolContext = { principal: { ...principal([]), actor: "agent:s1/wrap-up" }, token: "t" };
+    await agent.resolveApproval("a", "timeout", wrapUp);
+    expect(provider.requests[1]?.tools).toEqual([]);
+    expect(free.calls).toEqual([]);
+    expect(audit.events.find((e) => e.decision === "timeout")?.actor).toBe("agent:s1");
+  });
+
+  it("reports an approved call whose tool vanished as an error, not a rejection", async () => {
+    const send = tool("send", { requiresApproval: true });
+    const provider = scripted({ toolCalls: [{ id: "a", name: "send", input: {} }] });
+    const { agent, audit, store, events } = setup(provider, [send]);
+    await agent.sendUserMessage("go", ctx([]));
+    const withoutTool = buildAgent({ provider, store, tools: [], audit, emit: (e) => events.push(e), approvalTimeoutMs: 1000 });
+    await withoutTool.resolveApproval("a", "approved", ctx([]));
+    expect(audit.events.at(-1)).toMatchObject({ decision: "error", detail: "approved, but the tool is currently unavailable" });
+    expect(audit.events.some((e) => e.decision === "rejected")).toBe(false);
+  });
+
   it("only lets the delegating user resolve an approval", async () => {
     const send = tool("send", { requiresApproval: true });
     const { agent } = setup(scripted({ toolCalls: [{ id: "a", name: "send", input: {} }] }), [send]);

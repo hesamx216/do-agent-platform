@@ -6,6 +6,7 @@
 export const ISSUER = "do-agent-platform";
 export const AUDIENCE = "agent";
 export const MAX_TTL_SECONDS = 15 * 60;
+const CLOCK_SKEW_SECONDS = 30;
 
 export interface DelegationClaims {
   iss: string;
@@ -63,7 +64,9 @@ export interface IssueOptions {
 }
 
 export async function issueToken(secret: string, opts: IssueOptions): Promise<string> {
-  const ttl = Math.min(opts.ttlSeconds ?? 5 * 60, MAX_TTL_SECONDS);
+  const requested = opts.ttlSeconds ?? 5 * 60;
+  if (!Number.isFinite(requested) || requested < 1) throw new TokenError("ttlSeconds must be a positive number");
+  const ttl = Math.min(Math.floor(requested), MAX_TTL_SECONDS);
   const iat = Math.floor((opts.now ?? Date.now()) / 1000);
   const claims: DelegationClaims = {
     iss: ISSUER,
@@ -87,36 +90,46 @@ export async function verifyToken(secret: string, token: string, now = Date.now(
   const [header, body, sig] = parts as [string, string, string];
 
   let parsedHeader: unknown;
-  let claims: Partial<DelegationClaims>;
+  let parsedClaims: unknown;
+  let signature: Uint8Array<ArrayBuffer>;
   try {
     parsedHeader = JSON.parse(dec.decode(fromB64url(header)));
-    claims = JSON.parse(dec.decode(fromB64url(body))) as Partial<DelegationClaims>;
+    parsedClaims = JSON.parse(dec.decode(fromB64url(body)));
+    signature = fromB64url(sig);
   } catch {
     throw new TokenError("malformed token");
   }
+  if (!isObject(parsedHeader) || !isObject(parsedClaims)) throw new TokenError("malformed token");
+  const claims = parsedClaims as Partial<DelegationClaims>;
   // Pin the algorithm: never trust the header to choose it ("alg: none" / key confusion).
-  if ((parsedHeader as { alg?: unknown }).alg !== "HS256") throw new TokenError("unsupported alg");
+  if (parsedHeader.alg !== "HS256") throw new TokenError("unsupported alg");
 
-  const ok = await crypto.subtle.verify("HMAC", await hmacKey(secret), fromB64url(sig), enc.encode(`${header}.${body}`));
+  const ok = await crypto.subtle.verify("HMAC", await hmacKey(secret), signature, enc.encode(`${header}.${body}`));
   if (!ok) throw new TokenError("bad signature");
 
   const nowSec = Math.floor(now / 1000);
   if (claims.iss !== ISSUER || claims.aud !== AUDIENCE) throw new TokenError("wrong issuer/audience");
-  if (typeof claims.exp !== "number" || claims.exp <= nowSec) throw new TokenError("token expired");
-  if (typeof claims.iat !== "number" || claims.exp - claims.iat > MAX_TTL_SECONDS) {
-    throw new TokenError("token lifetime too long");
+  const { exp, iat } = claims;
+  if (typeof exp !== "number" || typeof iat !== "number" || !Number.isFinite(exp) || !Number.isFinite(iat)) {
+    throw new TokenError("missing iat/exp");
   }
-  if (typeof claims.sub !== "string" || !claims.sub || typeof claims.act?.sub !== "string") {
+  if (exp <= nowSec) throw new TokenError("token expired");
+  if (iat > nowSec + CLOCK_SKEW_SECONDS) throw new TokenError("token issued in the future");
+  // Bound the remaining lifetime against the clock too, so a future-dated iat cannot stretch it.
+  if (exp - iat > MAX_TTL_SECONDS || exp - nowSec > MAX_TTL_SECONDS) throw new TokenError("token lifetime too long");
+  if (typeof claims.sub !== "string" || !claims.sub || typeof claims.act?.sub !== "string" || !claims.act.sub) {
     throw new TokenError("missing subject/actor");
   }
   return {
     userId: claims.sub,
     actor: claims.act.sub,
     scopes: typeof claims.scope === "string" ? claims.scope.split(" ").filter(Boolean) : [],
-    expiresAt: claims.exp * 1000,
+    expiresAt: exp * 1000,
     tokenId: claims.jti ?? "",
   };
 }
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function hasScope(principal: Principal, required: string | undefined): boolean {
   return required === undefined || principal.scopes.includes(required);

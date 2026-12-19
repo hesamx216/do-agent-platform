@@ -1,8 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "types": ["node"],
-    "lib": ["ES2023", "DOM"]
+    "types": ["node", "@cloudflare/workers-types"]
   },
   "include": ["evals", "scripts"]
 }
