@@ -20,7 +20,7 @@ describe("accounting MCP server + client", () => {
     const conn = await connect(["customers:read", "invoices:read"]);
     const byName = Object.fromEntries(conn.tools.map((t) => [t.name, t]));
     expect(Object.keys(byName).sort()).toEqual(["list_customers", "lookup_invoice", "send_payment_reminder"]);
-    expect(byName.lookup_invoice).toMatchObject({ scope: "invoices:read", requiresApproval: false, source: "mcp" });
+    expect(byName.lookup_invoice).toMatchObject({ scope: "invoices:read", requiresApproval: false });
     expect(byName.send_payment_reminder).toMatchObject({ scope: "invoices:write", requiresApproval: true });
     expect(byName.lookup_invoice?.inputSchema).toMatchObject({ type: "object", required: ["invoice_id"] });
     await conn.close();

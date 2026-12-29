@@ -8,7 +8,6 @@ export interface PendingApproval {
   toolCall: ToolCall;
   /** Calls after this one from the same assistant turn, still to be processed once this one is resolved. */
   remaining: ToolCall[];
-  requestedAt: number;
   expiresAt: number;
   principal: Principal;
 }

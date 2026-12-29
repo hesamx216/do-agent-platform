@@ -32,7 +32,7 @@ interface Attachment {
   expiresAt: number;
 }
 
-export const SCHEDULE_SCOPE = "schedules:write";
+const SCHEDULE_SCOPE = "schedules:write";
 const SCHEDULED_TOKEN_TTL = 5 * 60;
 
 /**

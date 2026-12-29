@@ -44,7 +44,6 @@ export async function connectMcp(opts: McpClientOptions): Promise<McpConnection>
         // Default-deny: a tool without declared scope metadata needs an explicit per-tool scope.
         scope: typeof scope === "string" ? scope : `mcp:${t.name}`,
         requiresApproval: meta[META_APPROVAL] === true || t.annotations?.readOnlyHint !== true,
-        source: "mcp",
         async execute(input) {
           const result = await client.callTool({ name: t.name, arguments: input });
           const content = Array.isArray(result.content)

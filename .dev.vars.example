@@ -5,3 +5,5 @@ LLM_PROVIDER=mock
 ANTHROPIC_API_KEY=
 OPENAI_API_KEY=
 # OPENAI_BASE_URL=https://api.openai.com/v1
+# Enables POST /dev/token, which the demo page needs. Local only: anyone who can reach it can mint tokens.
+ALLOW_DEV_TOKENS=true

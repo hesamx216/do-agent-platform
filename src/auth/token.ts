@@ -3,12 +3,12 @@
  * RFC 8693 actor claim) and the allowed scopes. Implemented on WebCrypto, so it runs in Workers and Node alike.
  */
 
-export const ISSUER = "do-agent-platform";
-export const AUDIENCE = "agent";
+const ISSUER = "do-agent-platform";
+const AUDIENCE = "agent";
 export const MAX_TTL_SECONDS = 15 * 60;
 const CLOCK_SKEW_SECONDS = 30;
 
-export interface DelegationClaims {
+interface DelegationClaims {
   iss: string;
   aud: string;
   sub: string;

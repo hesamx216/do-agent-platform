@@ -19,11 +19,12 @@ export type ChatMessage =
   | { role: "assistant"; content: string; toolCalls?: ToolCall[] }
   | { role: "tool"; toolCallId: string; name: string; content: string; isError?: boolean };
 
+export const MAX_OUTPUT_TOKENS = 1024;
+
 export interface ChatRequest {
   system: string;
   messages: ChatMessage[];
   tools: ToolSpec[];
-  maxTokens?: number;
 }
 
 export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "other";
@@ -34,10 +35,8 @@ export interface ChatResponse {
   stopReason: StopReason;
 }
 
-export type TextDeltaHandler = (delta: string) => void;
-
 export interface LLMProvider {
   readonly name: string;
   /** Runs one model call. Text is streamed through `onText` as it arrives; the full response is returned at the end. */
-  chat(request: ChatRequest, onText?: TextDeltaHandler): Promise<ChatResponse>;
+  chat(request: ChatRequest, onText?: (delta: string) => void): Promise<ChatResponse>;
 }

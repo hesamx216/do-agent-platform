@@ -1,5 +1,6 @@
 import { assertOk, parseJsonObject, parseSse } from "./sse";
 import type { ChatMessage, ChatRequest, ChatResponse, LLMProvider, StopReason } from "./types";
+import { MAX_OUTPUT_TOKENS } from "./types";
 
 type OpenAIMessage =
   | { role: "system" | "user"; content: string }
@@ -29,7 +30,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       headers: { "content-type": "application/json", authorization: `Bearer ${this.opts.apiKey}` },
       body: JSON.stringify({
         model: this.opts.model,
-        max_tokens: request.maxTokens ?? 1024,
+        max_tokens: MAX_OUTPUT_TOKENS,
         stream: true,
         messages: toOpenAIMessages(request.system, request.messages),
         ...(request.tools.length && {
@@ -44,7 +45,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     let content = "";
     let stopReason: StopReason = "other";
     const calls = new Map<number, { id: string; name: string; args: string }>();
-    for await (const { data } of parseSse(await assertOk(res, "OpenAI"))) {
+    for await (const data of parseSse(await assertOk(res, "OpenAI"))) {
       if (data === "[DONE]") break;
       const chunk = JSON.parse(data) as {
         choices?: {

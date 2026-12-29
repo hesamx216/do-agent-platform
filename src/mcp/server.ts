@@ -14,7 +14,7 @@ const json = (value: unknown): CallToolResult => ({ content: [{ type: "text", te
 const fail = (message: string): CallToolResult => ({ content: [{ type: "text", text: message }], isError: true });
 
 /** Builds an MCP server bound to one caller. Every tool re-checks scope server-side (defense in depth). */
-export function createAccountingServer(principal: Principal): McpServer {
+function createAccountingServer(principal: Principal): McpServer {
   const server = new McpServer(
     { name: "fake-accounting", version: "0.1.0" },
     { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() },

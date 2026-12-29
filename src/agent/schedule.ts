@@ -1,6 +1,6 @@
 const DAILY = /^daily@([01]\d|2[0-3]):([0-5]\d)$/;
 const EVERY = /^every@(\d+)$/;
-export const MIN_INTERVAL_SECONDS = 60;
+const MIN_INTERVAL_SECONDS = 60;
 
 /** Validates a schedule spec: `daily@HH:MM` (UTC) or `every@<seconds>` (>= 60). Returns an error message or null. */
 export function validateSpec(spec: string): string | null {

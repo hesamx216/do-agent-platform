@@ -1,36 +1,8 @@
 # do-agent-platform
 
-A small agent framework on **Cloudflare Workers + Durable Objects**, written in strict TypeScript.
+A small agent framework in strict TypeScript on **Cloudflare Workers and Durable Objects**, for agents that act on a user's behalf without being trusted blindly. Each session is one Durable Object that streams over hibernatable WebSockets, calls tools through MCP, and pauses for human approval before the agent runs a tool with side effects, even if it is evicted while it waits. The agent holds only a short-lived, scoped delegation token, each of its tool decisions is audit-logged, and emails, phone numbers, Danish CPR numbers and IBANs are redacted before each model call. It works with Anthropic or any OpenAI-compatible API, supports scheduled runs, and ships with a deterministic mock model, so the demo, tests and 20-case eval suite run offline without an API key.
 
-- **One Durable Object per agent session.** Conversation state lives in DO SQLite and survives restarts.
-- **Streaming over WebSockets**, using the DO **hibernation API**, so idle sessions cost nothing.
-- **Tool calling** through a provider interface, with an **Anthropic Messages API** adapter and an **OpenAI-compatible** adapter.
-- **Human-in-the-loop approval.** Tools marked `requiresApproval` pause the run and persist it, then resume after an approve or reject message. A pending approval times out on its own.
-- **Scheduled runs** with DO alarms, e.g. a daily "check overdue invoices" prompt.
-- **MCP.** The Worker exposes an MCP server over fake accounting data, and the agent consumes it as an MCP client (official TypeScript SDK).
-- **Delegation.** The agent acts for a user with a short-lived, scoped JWT. Every tool call is checked against the token's scopes and audit-logged with who, what and on behalf of whom.
-- **PII redaction middleware** runs before every model call. It covers emails, phone numbers, Danish CPR numbers and IBANs, and restores the real values in the output.
-- **Eval harness**: 20 JSON cases, `npm run eval` prints a pass-rate table, and it runs in GitHub Actions.
-
-```
-src/
-  index.ts            Worker: routing, token check, /mcp, /dev/token, demo UI
-  env.ts              Bindings
-  agent/
-    session.ts        AgentSession Durable Object (WebSockets, alarms, SQLite)
-    loop.ts           Provider-agnostic agent loop with approval pause/resume
-    build.ts          Wires PII vault + provider + tools into a runner
-    store.ts          AgentStore interface, SqlStore (DO SQLite), MemoryStore
-    schedule.ts       daily@HH:MM / every@N schedule specs
-  llm/                LLMProvider interface, Anthropic + OpenAI-compatible adapters, SSE parser, mock model
-  pii/                Redaction vault, stream restorer, provider middleware
-  auth/               HS256 delegation tokens (WebCrypto), audit sinks
-  mcp/                MCP server (fake accounting data)
-  tools/              Tool interface, local tools, MCP client adapter
-evals/                cases.json + run.ts
-test/unit/            Node tests (PII, tokens, providers, MCP, loop, schedules)
-test/worker/          Durable Object integration tests in workerd (@cloudflare/vitest-plugin)
-```
+Built agent-first: specified and reviewed by me, implemented with coding agents.
 
 ## Architecture
 
@@ -79,19 +51,113 @@ sequenceDiagram
   M-->>DO: stream text, tool_use send_payment_reminder
   DO->>DO: scope check ✓, requiresApproval → persist pending, set alarm
   DO-->>U: approval_request {id, tool, input, expiresAt}
-  Note over DO: may hibernate or be evicted; state is in SQLite
+  Note over DO: may hibernate or be evicted, state is in SQLite
   U->>DO: {"type":"approve","id":...}
-  DO->>DO: re-verify token + scope, audit "approved"
+  DO->>DO: re-verify token + scope, clear pending
   DO->>S: tools/call (Bearer = user's delegation token)
   S-->>DO: result (server re-checks scope)
+  DO->>DO: audit "approved" (or "error")
   DO->>M: tool result (redacted)
   M-->>DO: final answer (streamed, placeholders restored)
   DO-->>U: text_delta… done
 ```
 
-## Run locally
+## Eval results
 
-Requirements: Node 20+.
+`npm run eval` runs 20 cases through the real agent loop, PII middleware and MCP server. These results use the default **mock model**, so they measure the framework's guarantees (routing, approval, scopes, redaction), not the quality of a language model.
+
+| Category | What it checks | Passed |
+| --- | --- | --- |
+| `tools` | The right tools are called, unknown invoices are handled, small talk calls nothing | 7/7 |
+| `approval` | Approve, reject, timeout, two approvals in a row, reminder for a paid invoice | 5/5 |
+| `scope` | Calls outside the token's scopes are denied, even when the model makes them anyway | 3/3 |
+| `pii` | PII in prompts and tool results never reaches the model and is restored for the user | 5/5 |
+| **Total** | | **20/20** |
+
+The check that no PII reached the model runs on **every** case, not only the `pii` ones. It looks for case-specific strings, every value the vault redacted, and anything a fresh detector pass finds in the messages the model received. With the PII middleware removed, 11 of the 20 cases fail.
+
+## Design decisions
+
+### Why Durable Objects
+
+An agent session is a long-lived, stateful, single-writer thing: one conversation, at most one pending approval, a few open sockets and some timers. A Durable Object is exactly that. It gives each session one addressable instance, its own SQLite database, WebSockets and an alarm, with no separate database, queue, lock or scheduler to run.
+
+- **Turns are serialized.** Each object has a promise chain, so messages, approvals and alarms never interleave, even though new events arrive while a turn waits for the model.
+- **Idle sessions can hibernate.** Sockets use the hibernation API, and the runtime answers pings without waking the object.
+- **One alarm, multiplexed.** An object has a single alarm, so it is always set to the earliest approval timeout or scheduled run. Each due item runs independently, so one failure does not block the others.
+- **The object is a thin shell around a portable loop.** `AgentRunner` knows nothing about Workers. The same code runs on SQLite in the object and in memory in the unit tests and evals.
+
+### How approval state survives hibernation
+
+A pending approval is **a stored record, not an awaited promise**. Nothing in memory is waiting, so the object can hibernate or be evicted at any point.
+
+1. When the model calls a tool that needs approval, the loop writes the call, the rest of that batch, the requesting principal and the expiry time to SQLite. It sets the alarm and ends the run.
+2. The socket's delegation token is kept in the WebSocket attachment, which also survives hibernation. A client that reconnects gets the pending approval in the `ready` message.
+3. Approve or reject is a new event. It wakes the object, which reloads the record, verifies the token and scope again, and continues from the stored call.
+4. If nobody answers, the alarm wakes the object and resolves the approval as a timeout.
+
+The record is cleared **before** the tool runs. A crash in the middle of a call is therefore reported as interrupted, never replayed: a missed reminder is better than one sent twice. An integration test evicts the object between the request and the approval to prove this path.
+
+### Delegation and token scopes
+
+The agent never gets the user's own credentials. It gets a token that says "agent X may do Y for user Z for the next few minutes". The token names both the user (`sub`) and the agent session (`act.sub`), so the audit log records who acted and for whom. Scopes are checked in the loop and again in the MCP server, because the model's choice of tool is untrusted input. Tool policy (scope and approval) travels as MCP metadata next to the tool, and missing metadata means the strict default: an explicit per-tool scope, and approval unless the tool is marked read-only.
+
+### PII redaction
+
+Redaction wraps the provider interface rather than living in prompts or tools, so there is one place that every model call must pass through. Values become stable placeholders such as `[EMAIL_1]`, which lets the model reason about "the same customer" across turns without seeing the address. Real values are restored on the way back, for the user and for tools. Detection is regex plus validation (IBAN checksum, CPR date) because it is fast, predictable and testable; the cost is that names and street addresses are not detected.
+
+### Smaller choices
+
+- **Provider-neutral messages.** Adapters translate to Anthropic content blocks or OpenAI `tool_calls`, and share one small SSE parser.
+- **MCP over a self service binding.** The agent calls its own Worker's `/mcp` with real HTTP semantics but no public round trip. The server is stateless, with a new instance per request.
+- **The mock model ignores which tools it was offered.** It therefore also plays a prompt-injected model, which exercises the server-side checks.
+- **Few dependencies.** The runtime dependencies are the MCP SDK, zod and `@cfworker/json-schema`. Tokens use WebCrypto.
+
+## Security model
+
+**Identity and delegation**
+
+- Users never give the agent their own credentials. Your backend mints a **delegation token**: an HS256 JWT with `sub` = user, `act.sub` = `agent:<sessionId>` (RFC 8693 actor claim), `scope` = space-separated scopes, and a lifetime of at most **15 minutes**. `alg` is pinned, so `none` and algorithm-confusion tokens are rejected.
+- The Worker rejects a token whose `act.sub` is not the session in the URL, so a token for session A cannot drive session B. The DO binds each session to the first user who uses it and rejects other users.
+- Long-lived sockets do not extend authority. Each message re-verifies the token stored on the socket. Sockets with an expired token stop receiving live output, and the client must send `{"type":"auth"}` with a fresh token.
+- Token verification rejects tokens issued in the future (beyond 30 s of clock skew) and bounds the remaining lifetime against the clock, so a forged-forward `iat` cannot stretch it.
+
+**Tool authorization**
+
+- Tools outside the token's scopes are **not offered to the model**.
+- They are also **denied if called anyway** (hallucination, prompt injection) and checked again at execution time. That matters because an approval can arrive after the token expired.
+- The **MCP server re-checks scopes itself** with the same bearer token (defense in depth). The `/mcp` endpoint is never callable without a valid token. Tools from an external MCP server that declare no scope are default-denied: they need an explicit `mcp:<tool>` scope.
+- Side-effecting tools require **human approval**. Only the user the agent acts for can resolve it. It **times out** (default 300 s); after a timeout the wrap-up turn gets **no tools** and a scope-less token, so the model can explain what happened but cannot act.
+- Approved calls run **at most once**: the pending approval is cleared before the tool executes, so a crash mid-call is reported as interrupted instead of being replayed.
+- **Scheduled runs** use a standing delegation that is limited at creation time. Creating or deleting one needs `schedules:write`. It can only hold a subset of the creator's scopes and never `schedules:write` itself. Each run mints a fresh 5-minute token with actor `agent:<id>/schedule:<sid>`, so the audit log tells scheduled actions apart from interactive ones. Once a user approves a call from a scheduled run, the rest of that run continues with the approving user's token and scopes.
+
+**Audit**
+
+- Every tool decision the agent makes (`allowed`, `denied`, `pending`, `approved`, `rejected`, `timeout`, `error`) is written to the session's SQLite `audit_log` and to Workers logs as structured JSON. Each entry records actor, on-behalf-of user, token id (`jti`), tool, scope and **redacted** arguments.
+
+**PII**
+
+- `withPiiRedaction` wraps the provider. The system prompt, user text, tool results, earlier tool arguments (keys and values) and tool descriptions/schemas are redacted to stable placeholders (`[EMAIL_1]`, `[CPR_1]`…) **before any model call**.
+- The vault is persisted per session, so the same value keeps the same placeholder across turns and restarts.
+- Restoring happens only on the way back, and only for placeholders the vault issued. The model cannot invent `[EMAIL_9]` to extract data, and placeholders split across stream chunks are reassembled.
+- Restored values go only to the session owner and to tools that run with the owner's delegated scopes. Anything that comes back from a tool is redacted again before the next model call.
+- Detection is regex-based: IBANs need a valid mod-97 checksum, CPR numbers need a plausible date, and Danish local phone numbers must start with 2–9. This is a safety net, not a guarantee. Free-form names and addresses are not detected.
+
+**Known limitations**
+
+- `POST /dev/token` is for local development only. It is off by default and turned on in `.dev.vars`. Never set `ALLOW_DEV_TOKENS=true` on a deployed Worker: anyone could mint a token for any user. In production, mint tokens in your auth backend.
+- HS256 means the Worker and the issuer share a secret. Use asymmetric keys (ES256 + JWKS) if the issuer is a separate system.
+- Tokens in the WebSocket query string can end up in access logs. They are short-lived; use the `Authorization` header where your client allows it.
+- Messages and the PII vault hold the original values in the session's SQLite database. Redaction protects the model boundary and the arguments in the audit log, not storage. Error details in the audit log are not redacted.
+- Approval and audit logging happen in the agent loop, not in the MCP server. Whoever holds a token with `invoices:write` can call `/mcp` directly, without an approval or an audit entry.
+- The outcome of a tool call is logged after it runs. If the object dies mid-call, the audit log shows only `pending`, although the side effect may have happened.
+- An external `MCP_URL` server receives the user's delegation token, so only point it at a server you trust.
+- There is no rate limiting or cost control on model calls.
+- Any valid token for the session owner can read its history, audit log and schedules, and reject a pending approval, regardless of scopes.
+
+## How to run locally
+
+Requirements: Node 22.19+ (needed by wrangler).
 
 ```bash
 npm install
@@ -117,14 +183,25 @@ OPENAI_API_KEY=...
 OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
-### API
+### Tests and evals
+
+```bash
+npm run typecheck   # strict TypeScript for src, tests, evals and scripts
+npm test            # unit tests (Node) + Durable Object integration tests (workerd)
+npm run eval        # 20 cases; exits 1 below EVAL_MIN_PASS_RATE (default 1.0)
+EVAL_PROVIDER=anthropic ANTHROPIC_API_KEY=... EVAL_MIN_PASS_RATE=0.8 npm run eval   # against a real model
+```
+
+CI (`.github/workflows/ci.yml`) runs the same steps plus a `wrangler deploy --dry-run` bundle, and writes the full eval table to the run summary.
+
+## API
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
 | `GET /agents/:id/ws` | `?token=` or `Authorization: Bearer` | WebSocket session |
 | `GET /agents/:id/history` | Bearer | Messages + pending approval |
 | `GET /agents/:id/audit` | Bearer | Audit log for the session |
-| `GET/POST /agents/:id/schedules`, `DELETE /agents/:id/schedules/:sid` | Bearer (`schedules:write` to create) | Scheduled prompts |
+| `GET/POST /agents/:id/schedules`, `DELETE /agents/:id/schedules/:sid` | Bearer (`schedules:write` to create or delete) | Scheduled prompts |
 | `POST /mcp` | Bearer | MCP server (Streamable HTTP, stateless, JSON responses) |
 | `POST /dev/token` | none, only when `ALLOW_DEV_TOKENS=true` | Mint a dev token |
 
@@ -154,82 +231,37 @@ curl -X POST localhost:8787/agents/demo/schedules -H "Authorization: Bearer $TOK
   -d '{"prompt":"List overdue customers","spec":"daily@09:00"}'
 ```
 
-## Tests and evals
+## Project layout
 
-```bash
-npm run typecheck   # strict TS for src, tests, evals
-npm test            # unit tests (node) + Durable Object integration tests (workerd)
-npm run eval        # 20 cases, pass-rate table; exits 1 below EVAL_MIN_PASS_RATE (default 1.0)
-EVAL_PROVIDER=anthropic ANTHROPIC_API_KEY=... EVAL_MIN_PASS_RATE=0.8 npm run eval   # against a real model
 ```
-
-Each eval case checks expected tool calls, whether an approval was triggered, executed vs. denied calls, output content, and **PII never sent to the model**. The PII check runs on every case and has three parts: case-specific strings, every value the vault ever redacted, and a fresh detector pass over the exact payloads the model received. If you remove the PII middleware, 11 of the 20 cases fail.
-
-The integration tests run the real Worker and Durable Object in workerd. They cover streaming over WebSocket, MCP over the self service binding, approval surviving `evictDurableObject`, approval timeout via the alarm, scope denial, scheduled runs, and session ownership.
-
-CI (`.github/workflows/ci.yml`) runs typecheck, tests, evals (with a summary table on the run page) and a `wrangler deploy --dry-run` bundle.
-
-## Design decisions
-
-- **The DO is a thin shell around a pure loop.** `AgentRunner` knows nothing about Workers. It talks to an `AgentStore`, an `LLMProvider`, `Tool`s and an `AuditSink`. That is why the same code runs in the DO (SQLite), in unit tests and in the eval harness (memory), and why most tests are fast Node tests.
-- **Persist after every step.** User message, assistant turn, each tool result and the pending approval are written before the next await. If the DO is evicted mid-run, the next turn closes dangling tool calls with an error result, so the history stays valid for the model.
-- **Approval is a persisted state, not an awaited promise.** A pending approval stores the call, the rest of the batch and the principal, then the run ends. Approve/reject is a new event that resumes from storage. The DO can hibernate for the whole wait.
-- **One alarm, multiplexed.** DOs have a single alarm, so it is set to `min(pending.expiresAt, schedules.nextRunAt)` after every change. Each due item runs independently, so one failing run (e.g. an LLM outage) does not block the others, and the alarm is always re-armed.
-- **Turns are serialized.** Each DO has a promise chain, so messages, approvals and alarms never interleave, even though the DO accepts new events while a turn awaits the model or a tool.
-- **Hibernation API.** `ctx.acceptWebSocket` plus `webSocketMessage`. The delegation token is stored in the socket attachment so it survives hibernation. Ping/pong is answered by the runtime without waking the DO.
-- **Provider-neutral message format** (`user` / `assistant` with `toolCalls` / `tool`). Adapters map it to Anthropic content blocks (merging consecutive roles, `tool_result` in user turns) or OpenAI `tool_calls`. Both adapters stream over a small SSE parser.
-- **MCP server is stateless Streamable HTTP**: a fresh `McpServer` per request with JSON responses, which suits Workers without sticky sessions. Policy is read from MCP tool metadata (`_meta` scope + approval). Any tool not annotated `readOnlyHint: true` requires approval by default.
-- **The agent reaches MCP through a self service binding** (`SELF`). It is real HTTP semantics between Worker invocations with no public round trip. Set `MCP_URL` to use an external server instead.
-- **The mock model is a feature.** It makes `wrangler dev`, the tests and CI deterministic. It does not filter by offered tools, so it also behaves like a prompt-injected model calling tools it should not, which exercises the server-side checks.
-- **Small dependency surface.** JWT is about 100 lines of WebCrypto, and the PII and SSE code is hand-written. Runtime dependencies are only the MCP SDK, zod and `@cfworker/json-schema` (MCP's eval-free validator for Workers).
-
-## Security model
-
-**Identity and delegation**
-
-- Users never give the agent their own credentials. Your backend mints a **delegation token**: an HS256 JWT with `sub` = user, `act.sub` = `agent:<sessionId>` (RFC 8693 actor claim), `scope` = space-separated scopes, and a lifetime of at most **15 minutes**. `alg` is pinned, so `none` and algorithm-confusion tokens are rejected.
-- The Worker rejects a token whose `act.sub` is not the session in the URL, so a token for session A cannot drive session B. The DO binds each session to the first user who uses it and rejects other users.
-- Long-lived sockets do not extend authority. Each message re-verifies the token stored on the socket. Sockets with an expired token stop receiving live output, and the client must send `{"type":"auth"}` with a fresh token.
-- Token verification rejects tokens issued in the future (beyond 30 s of clock skew) and bounds the remaining lifetime against the clock, so a forged-forward `iat` cannot stretch it.
-
-**Tool authorization**
-
-- Tools outside the token's scopes are **not offered to the model**.
-- They are also **denied if called anyway** (hallucination, prompt injection) and checked again at execution time. That matters because an approval can arrive after the token expired.
-- The **MCP server re-checks scopes itself** with the same bearer token (defense in depth). The `/mcp` endpoint is never callable without a valid token. Tools from an external MCP server that declare no scope are default-denied: they need an explicit `mcp:<tool>` scope.
-- Side-effecting tools require **human approval**. Only the user the agent acts for can resolve it. It **times out** (default 300 s); after a timeout the wrap-up turn gets **no tools** and a scope-less token, so the model can explain what happened but cannot act.
-- Approved calls run **at most once**: the pending approval is cleared before the tool executes, so a crash mid-call is reported as interrupted instead of being replayed.
-- **Scheduled runs** use a standing delegation that is limited at creation time. Creating or deleting one needs `schedules:write`. It can only hold a subset of the creator's scopes and never `schedules:write` itself. Each run mints a fresh 5-minute token with actor `agent:<id>/schedule:<sid>`, so the audit log tells scheduled actions apart from interactive ones.
-
-**Audit**
-
-- Every tool decision (`allowed`, `denied`, `pending`, `approved`, `rejected`, `timeout`, `error`) is written to the session's SQLite `audit_log` and to Workers logs as structured JSON. Each entry records actor, on-behalf-of user, token id (`jti`), tool, scope and **redacted** arguments.
-
-**PII**
-
-- `withPiiRedaction` wraps the provider. The system prompt, user text, tool results, earlier tool arguments (keys and values) and tool descriptions/schemas are redacted to stable placeholders (`[EMAIL_1]`, `[CPR_1]`…) **before any model call**.
-- The vault is persisted per session, so the same value keeps the same placeholder across turns and restarts.
-- Restoring happens only on the way back, and only for placeholders the vault issued. The model cannot invent `[EMAIL_9]` to extract data, and placeholders split across stream chunks are reassembled.
-- Restored values go only to the session owner and to tools that run with the owner's delegated scopes. Anything that comes back from a tool is redacted again before the next model call.
-- Detection is regex-based: IBANs need a valid mod-97 checksum, CPR numbers need a plausible date, and Danish local phone numbers must start with 2–9. This is a safety net, not a guarantee. Free-form names and addresses are not detected.
-
-**Known limitations**
-
-- `POST /dev/token` is for local development only. Set `ALLOW_DEV_TOKENS=false` in production and mint tokens in your auth backend.
-- HS256 means the Worker and the issuer share a secret. Use asymmetric keys (ES256 + JWKS) if the issuer is a separate system.
-- Tokens in the WebSocket query string can end up in access logs. They are short-lived; use the `Authorization` header where your client allows it.
-- There is no rate limiting or cost control on model calls.
-- Any valid token for the session owner can read its history and audit log, regardless of scopes.
+src/
+  index.ts            Worker: routing, token check, /mcp, /dev/token, demo UI
+  env.ts              Bindings
+  agent/
+    session.ts        AgentSession Durable Object (WebSockets, alarms, SQLite)
+    loop.ts           Provider-agnostic agent loop with approval pause/resume
+    build.ts          Wires PII vault + provider + tools into a runner
+    store.ts          AgentStore interface, SqlStore (DO SQLite), MemoryStore
+    schedule.ts       daily@HH:MM / every@N schedule specs
+  llm/                LLMProvider interface, Anthropic + OpenAI-compatible adapters, SSE parser, mock model
+  pii/                Redaction vault, stream restorer, provider middleware
+  auth/               HS256 delegation tokens (WebCrypto), audit sinks
+  mcp/                MCP server (fake accounting data)
+  tools/              Tool interface, local tools, MCP client adapter
+evals/                cases.json + run.ts
+test/unit/            Node tests (PII, tokens, providers, MCP, loop, schedules)
+test/worker/          Durable Object integration tests in workerd (@cloudflare/vitest-plugin)
+```
 
 ## Deploy
 
 ```bash
 npx wrangler secret put JWT_SECRET
 npx wrangler secret put ANTHROPIC_API_KEY   # if LLM_PROVIDER=anthropic
-# set LLM_PROVIDER and ALLOW_DEV_TOKENS=false in wrangler.jsonc vars
+# set LLM_PROVIDER in wrangler.jsonc vars; the demo page needs /dev/token, so it only works locally
 npm run deploy
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)

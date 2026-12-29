@@ -7,7 +7,7 @@ export interface ToolContext {
   token: string;
 }
 
-export interface ToolResult {
+interface ToolResult {
   content: string;
   isError?: boolean;
 }
@@ -20,7 +20,6 @@ export interface Tool {
   scope?: string;
   /** Pause for a human approve/reject before executing. */
   requiresApproval?: boolean;
-  source: "local" | "mcp";
   execute(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult>;
 }
 

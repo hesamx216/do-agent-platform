@@ -1,5 +1,6 @@
 import { assertOk, parseJsonObject, parseSse } from "./sse";
 import type { ChatMessage, ChatRequest, ChatResponse, LLMProvider, StopReason, ToolCall } from "./types";
+import { MAX_OUTPUT_TOKENS } from "./types";
 
 type ContentBlock =
   | { type: "text"; text: string }
@@ -14,7 +15,6 @@ interface AnthropicMessage {
 export interface AnthropicOptions {
   apiKey: string;
   model: string;
-  baseUrl?: string;
   fetch?: typeof fetch;
 }
 
@@ -25,7 +25,7 @@ export class AnthropicProvider implements LLMProvider {
 
   async chat(request: ChatRequest, onText?: (delta: string) => void): Promise<ChatResponse> {
     const doFetch = this.opts.fetch ?? fetch;
-    const res = await doFetch(`${this.opts.baseUrl ?? "https://api.anthropic.com"}/v1/messages`, {
+    const res = await doFetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -34,7 +34,7 @@ export class AnthropicProvider implements LLMProvider {
       },
       body: JSON.stringify({
         model: this.opts.model,
-        max_tokens: request.maxTokens ?? 1024,
+        max_tokens: MAX_OUTPUT_TOKENS,
         stream: true,
         system: request.system,
         messages: toAnthropicMessages(request.messages),
@@ -45,7 +45,7 @@ export class AnthropicProvider implements LLMProvider {
     let content = "";
     let stopReason: StopReason = "other";
     const blocks = new Map<number, { id: string; name: string; json: string }>();
-    for await (const { data } of parseSse(await assertOk(res, "Anthropic"))) {
+    for await (const data of parseSse(await assertOk(res, "Anthropic"))) {
       const ev = JSON.parse(data) as {
         type: string;
         index?: number;

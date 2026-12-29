@@ -36,7 +36,6 @@ function tool(name: string, opts: Partial<Tool> = {}): Tool & { calls: Record<st
     name,
     description: name,
     inputSchema: { type: "object" },
-    source: "local",
     calls,
     async execute(input) {
       calls.push(input);

@@ -6,7 +6,7 @@ import type { Tool } from "../tools/types";
 import { type AgentEvent, AgentRunner } from "./loop";
 import type { AgentStore } from "./store";
 
-export const SYSTEM_PROMPT = `You are a bookkeeping assistant acting on behalf of a user.
+const SYSTEM_PROMPT = `You are a bookkeeping assistant acting on behalf of a user.
 Use the available tools to look up customers and invoices and to send payment reminders.
 Personal data appears as placeholders like [EMAIL_1] or [PHONE_2]; refer to them verbatim and never guess the real value.
 Be concise.`;
@@ -18,7 +18,6 @@ export interface BuildAgentOptions {
   audit: AuditSink;
   emit: (event: AgentEvent) => void;
   approvalTimeoutMs: number;
-  system?: string;
   now?: () => number;
 }
 
@@ -31,7 +30,7 @@ export function buildAgent(opts: BuildAgentOptions): AgentRunner {
     store: opts.store,
     audit: opts.audit,
     emit: opts.emit,
-    system: opts.system ?? SYSTEM_PROMPT,
+    system: SYSTEM_PROMPT,
     approvalTimeoutMs: opts.approvalTimeoutMs,
     redact: (s) => vault.redact(s),
     ...(opts.now && { now: opts.now }),

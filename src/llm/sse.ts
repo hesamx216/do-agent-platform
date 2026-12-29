@@ -1,13 +1,7 @@
-export interface SseEvent {
-  event: string;
-  data: string;
-}
-
-/** Minimal Server-Sent Events parser over a fetch body. */
-export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
+/** Minimal Server-Sent Events parser over a fetch body; yields each event's `data`. */
+export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const reader = body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
-  let event = "message";
   let data: string[] = [];
   for (;;) {
     const { value, done } = await reader.read();
@@ -17,17 +11,14 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
       const line = buffer.slice(0, nl).replace(/\r$/, "");
       buffer = buffer.slice(nl + 1);
       if (line === "") {
-        if (data.length) yield { event, data: data.join("\n") };
-        event = "message";
+        if (data.length) yield data.join("\n");
         data = [];
-      } else if (line.startsWith("event:")) {
-        event = line.slice(6).trim();
       } else if (line.startsWith("data:")) {
         data.push(line.slice(5).replace(/^ /, ""));
       }
     }
     if (done) {
-      if (data.length) yield { event, data: data.join("\n") };
+      if (data.length) yield data.join("\n");
       return;
     }
   }

@@ -31,9 +31,11 @@ export interface AgentDeps {
   approvalTimeoutMs: number;
   /** Applied to tool arguments before they are written to the audit log. */
   redact: (text: string) => string;
-  maxSteps?: number;
   now?: () => number;
 }
+
+/** Model calls per run before giving up, so a looping model cannot run forever. */
+const MAX_STEPS = 8;
 
 export class ApprovalError extends Error {
   override readonly name = "ApprovalError";
@@ -100,7 +102,7 @@ export class AgentRunner {
   private async loop(ctx: ToolContext, tools: readonly Tool[] = this.deps.tools): Promise<RunOutcome> {
     const { provider, store, emit } = this.deps;
     const visible = tools.filter((t) => hasScope(ctx.principal, t.scope));
-    for (let step = 0; step < (this.deps.maxSteps ?? 8); step++) {
+    for (let step = 0; step < MAX_STEPS; step++) {
       const response = await provider.chat(
         { system: this.deps.system, messages: store.messages(), tools: visible.map(toSpec) },
         (text) => emit({ type: "text_delta", text }),
@@ -138,13 +140,11 @@ export class AgentRunner {
         continue;
       }
       if (tool.requiresApproval) {
-        const now = this.now();
         const pending: PendingApproval = {
           id: call.id,
           toolCall: call,
           remaining: calls.slice(i + 1),
-          requestedAt: now,
-          expiresAt: now + this.deps.approvalTimeoutMs,
+          expiresAt: this.now() + this.deps.approvalTimeoutMs,
           principal: ctx.principal,
         };
         this.deps.store.setPending(pending);

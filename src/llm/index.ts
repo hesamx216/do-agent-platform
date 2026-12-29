@@ -31,5 +31,3 @@ export function createProvider(env: ProviderEnv): LLMProvider {
       throw new Error(`Unknown LLM_PROVIDER "${env.LLM_PROVIDER}"`);
   }
 }
-
-export type { LLMProvider } from "./types";
