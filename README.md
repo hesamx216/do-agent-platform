@@ -133,7 +133,7 @@ Redaction wraps the provider interface rather than living in prompts or tools, s
 
 **Audit**
 
-- Every tool decision the agent makes (`allowed`, `denied`, `pending`, `approved`, `rejected`, `timeout`, `error`) is written to the session's SQLite `audit_log` and to Workers logs as structured JSON. Each entry records actor, on-behalf-of user, token id (`jti`), tool, scope and **redacted** arguments.
+- Every tool decision the agent makes (`allowed`, `denied`, `pending`, `approved`, `rejected`, `timeout`, `error`) is written to the session's SQLite `audit_log` and to Workers logs as structured JSON. Each entry records actor, on-behalf-of user, token id (`jti`), tool, scope and **redacted** arguments and error details.
 
 **PII**
 
@@ -148,10 +148,11 @@ Redaction wraps the provider interface rather than living in prompts or tools, s
 - `POST /dev/token` is for local development only. It is off by default and turned on in `.dev.vars`. Never set `ALLOW_DEV_TOKENS=true` on a deployed Worker: anyone could mint a token for any user. In production, mint tokens in your auth backend.
 - HS256 means the Worker and the issuer share a secret. Use asymmetric keys (ES256 + JWKS) if the issuer is a separate system.
 - Tokens in the WebSocket query string can end up in access logs. They are short-lived; use the `Authorization` header where your client allows it.
-- Messages and the PII vault hold the original values in the session's SQLite database. Redaction protects the model boundary and the arguments in the audit log, not storage. Error details in the audit log are not redacted.
+- Messages and the PII vault hold the original values in the session's SQLite database. Redaction protects the model boundary and the audit log, not storage.
 - Approval and audit logging happen in the agent loop, not in the MCP server. Whoever holds a token with `invoices:write` can call `/mcp` directly, without an approval or an audit entry.
 - The outcome of a tool call is logged after it runs. If the object dies mid-call, the audit log shows only `pending`, although the side effect may have happened.
 - An external `MCP_URL` server receives the user's delegation token, so only point it at a server you trust.
+- The model sees only the newest turns of a long session (about 200,000 characters). Older messages stay in the history but are not sent.
 - There is no rate limiting or cost control on model calls.
 - Any valid token for the session owner can read its history, audit log and schedules, and reject a pending approval, regardless of scopes.
 

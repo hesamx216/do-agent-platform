@@ -54,8 +54,10 @@ function isPlausibleCpr(match: string): boolean {
 // Order matters: earlier detectors win, and their placeholders contain too few digits to re-match later ones.
 const DETECTORS: Detector[] = [
   {
+    // Any alphabet (søren@blåbær.dk); \p{M} covers letters stored as base + accent. The local part is capped at the
+    // RFC limit of 64: unbounded, a long text without "@" takes quadratic time.
     kind: "EMAIL",
-    pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+    pattern: /[\p{L}\p{M}\p{N}._%+-]{1,64}@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.[\p{L}\p{M}]{2,}/gu,
     normalize: (v) => v.toLowerCase(),
   },
   {
@@ -65,18 +67,18 @@ const DETECTORS: Detector[] = [
     normalize: (v) => v.replace(/\s/g, "").toUpperCase(),
   },
   {
-    // Danish CPR: DDMMYY-SSSS (dash optional). Modulus-11 is not required since 2007, so only the date is validated.
+    // Danish CPR: DDMMYY-SSSS (hyphen or en dash, optional, may be spaced). Modulus-11 is not required since 2007, so only the date is validated.
     kind: "CPR",
-    pattern: /(?<!\d)(?<!\d-)\d{6}[- ]?\d{4}(?!\d)(?!-\d)/g,
+    pattern: /(?<!\d)(?<!\d-)\d{6}(?: ?[-–] ?| )?\d{4}(?!\d)(?!-\d)/g,
     accept: (m) => (isPlausibleCpr(m) ? m : null),
     normalize: digitsOnly,
   },
   {
-    // International (+45 / 0045 ...) or Danish 8-digit local numbers ("22 34 56 78", "22345678", "2234 5678").
+    // International (+45 / 0045 ...) or Danish 8-digit local numbers ("22 34 56 78", "22345678", "2234 5678", "22-34-56-78").
     // Danish subscriber numbers never start with 0 or 1; the digit-group lookarounds avoid matching inside longer runs.
     kind: "PHONE",
     pattern:
-      /(?<![\w+]|\d |\d-)(?:(?:\+|00)[1-9]\d{0,2}(?:[ .-]?\d){6,12}|[2-9]\d ?\d{2} ?\d{2} ?\d{2}|[2-9]\d{3} \d{4})(?!\w| \d|-\d)/g,
+      /(?<![\w+]|\d |\d-)(?:(?:\+|00)[1-9]\d{0,2}(?:[ .-]?\d){6,12}|[2-9]\d ?\d{2} ?\d{2} ?\d{2}|[2-9]\d{3} \d{4}|[2-9]\d([.-])\d{2}\1\d{2}\1\d{2})(?!\w| \d|-\d)/g,
     normalize: digitsOnly,
   },
 ];

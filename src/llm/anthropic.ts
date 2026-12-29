@@ -1,6 +1,6 @@
 import { assertOk, parseJsonObject, parseSse } from "./sse";
 import type { ChatMessage, ChatRequest, ChatResponse, LLMProvider, StopReason, ToolCall } from "./types";
-import { MAX_OUTPUT_TOKENS } from "./types";
+import { MAX_OUTPUT_TOKENS, MODEL_TIMEOUT_MS } from "./types";
 
 type ContentBlock =
   | { type: "text"; text: string }
@@ -27,6 +27,7 @@ export class AnthropicProvider implements LLMProvider {
     const doFetch = this.opts.fetch ?? fetch;
     const res = await doFetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
+      signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
       headers: {
         "content-type": "application/json",
         "x-api-key": this.opts.apiKey,

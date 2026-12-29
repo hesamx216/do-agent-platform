@@ -19,7 +19,9 @@ export type ChatMessage =
   | { role: "assistant"; content: string; toolCalls?: ToolCall[] }
   | { role: "tool"; toolCallId: string; name: string; content: string; isError?: boolean };
 
-export const MAX_OUTPUT_TOKENS = 1024;
+export const MAX_OUTPUT_TOKENS = 2048;
+/** Covers the whole streamed answer. Turns are serialized, so a hung model call would block the session. */
+export const MODEL_TIMEOUT_MS = 120_000;
 
 export interface ChatRequest {
   system: string;

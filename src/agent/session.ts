@@ -34,6 +34,7 @@ interface Attachment {
 
 const SCHEDULE_SCOPE = "schedules:write";
 const SCHEDULED_TOKEN_TTL = 5 * 60;
+const ALARM_RETRY_MS = 60_000;
 
 /**
  * One Durable Object per agent session. It owns the conversation (SQLite), the WebSocket connections
@@ -242,8 +243,10 @@ export class AgentSession extends DurableObject<Env> {
     const times = [this.store.pending()?.expiresAt, ...this.store.schedules().map((s) => s.nextRunAt)].filter(
       (t): t is number => typeof t === "number",
     );
-    if (times.length) await this.ctx.storage.setAlarm(Math.min(...times));
-    else await this.ctx.storage.deleteAlarm();
+    if (!times.length) return this.ctx.storage.deleteAlarm();
+    const now = Date.now();
+    // Overdue means handling it just failed (e.g. a missing API key): wait, or the alarm would fire in a tight loop.
+    await this.ctx.storage.setAlarm(Math.min(...times.map((t) => (t > now ? t : now + ALARM_RETRY_MS))));
   }
 
   // ---- plumbing -------------------------------------------------------------------------------------------

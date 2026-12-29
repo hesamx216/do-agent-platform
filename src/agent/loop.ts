@@ -37,6 +37,25 @@ export interface AgentDeps {
 /** Model calls per run before giving up, so a looping model cannot run forever. */
 const MAX_STEPS = 8;
 
+/** History sent per model call, in characters of JSON (very roughly 50k tokens). */
+const MAX_HISTORY_CHARS = 200_000;
+
+/**
+ * The newest whole turns that fit the limit, so long sessions keep working. Cuts only at a user message, which keeps
+ * every tool call together with its result.
+ * shortcut: the current turn is always sent in full, summarize or trim tool results if one turn can exceed the model's limit.
+ */
+function recentTurns(messages: ChatMessage[]): ChatMessage[] {
+  let start = 0;
+  let size = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    size += JSON.stringify(messages[i]).length;
+    if (size > MAX_HISTORY_CHARS && start > 0) break;
+    if (messages[i]?.role === "user") start = i;
+  }
+  return messages.slice(start);
+}
+
 export class ApprovalError extends Error {
   override readonly name = "ApprovalError";
 }
@@ -104,14 +123,21 @@ export class AgentRunner {
     const visible = tools.filter((t) => hasScope(ctx.principal, t.scope));
     for (let step = 0; step < MAX_STEPS; step++) {
       const response = await provider.chat(
-        { system: this.deps.system, messages: store.messages(), tools: visible.map(toSpec) },
+        { system: this.deps.system, messages: recentTurns(store.messages()), tools: visible.map(toSpec) },
         (text) => emit({ type: "text_delta", text }),
       );
-      store.append({
-        role: "assistant",
-        content: response.content,
-        ...(response.toolCalls.length && { toolCalls: response.toolCalls }),
-      });
+      // Cut off by the token limit, a filter or a dropped connection: never act on it or present it as complete.
+      if (response.stopReason === "max_tokens" || response.stopReason === "other") {
+        throw new Error(`the model stopped before finishing its answer (${response.stopReason})`);
+      }
+      // Some APIs reject a history that contains an assistant message with neither text nor tool calls.
+      if (response.content || response.toolCalls.length) {
+        store.append({
+          role: "assistant",
+          content: response.content,
+          ...(response.toolCalls.length && { toolCalls: response.toolCalls }),
+        });
+      }
       if (response.toolCalls.length === 0) {
         emit({ type: "done", content: response.content });
         return { status: "done", content: response.content };
@@ -198,7 +224,7 @@ export class AgentRunner {
       scope,
       decision,
       args: this.deps.redact(JSON.stringify(call.input)),
-      ...(detail && { detail }),
+      ...(detail && { detail: this.deps.redact(detail) }),
     });
   }
 

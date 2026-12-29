@@ -143,6 +143,23 @@ describe("AgentSession durable object", () => {
     c.ws.close();
   });
 
+  it("waits before retrying when an approval timeout cannot be processed", async () => {
+    const sid = newSession();
+    const c = await connect(sid, await token(sid));
+    await c.until("ready");
+    c.send({ type: "message", text: "Remind INV-1004" });
+    await c.until("approval_request");
+    await runInDurableObject(stubFor(sid), (instance: AgentSession, state) => {
+      state.storage.sql.exec("UPDATE kv SET value = json_set(value, '$.expiresAt', ?) WHERE key = 'pending'", Date.now() - 1);
+      // A deploy that selects a provider without its API key.
+      Object.assign(instance, { env: { ...env, LLM_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "" } });
+    });
+    expect(await runDurableObjectAlarm(stubFor(sid))).toBe(true);
+    const next = await runInDurableObject(stubFor(sid), (_: AgentSession, state) => state.storage.getAlarm());
+    expect(next! - Date.now()).toBeGreaterThan(30_000);
+    c.ws.close();
+  });
+
   it("denies tools outside the token's scopes", async () => {
     const sid = newSession();
     const c = await connect(sid, await token(sid, ["customers:read"]));

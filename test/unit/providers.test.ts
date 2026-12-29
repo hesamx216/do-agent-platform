@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AnthropicProvider, toAnthropicMessages } from "../../src/llm/anthropic";
 import { OpenAICompatibleProvider, toOpenAIMessages } from "../../src/llm/openai";
 import type { ChatMessage, ChatRequest } from "../../src/llm/types";
@@ -129,6 +129,18 @@ describe("OpenAICompatibleProvider", () => {
     expect(captured.url).toBe("https://llm.example/v1/chat/completions");
   });
 
+  it.each([["stop", "end_turn"], ["eos_token", "end_turn"], ["length", "max_tokens"], [null, "other"]])("maps finish_reason %s to %s", async (finish, expected) => {
+    const frames = [`data: ${JSON.stringify({ choices: [{ delta: { content: "x" }, finish_reason: finish }] })}\n\n`];
+    const provider = new OpenAICompatibleProvider({ apiKey: "k", model: "m", fetch: sseFetch(frames, {}) });
+    expect((await provider.chat(request)).stopReason).toBe(expected);
+  });
+
+  it("surfaces an error sent in the middle of the stream", async () => {
+    const frames = ['data: {"choices":[{"delta":{"content":"The total is 4"}}]}\n\n', 'data: {"error":{"message":"overloaded"}}\n\n'];
+    const provider = new OpenAICompatibleProvider({ apiKey: "k", model: "m", fetch: sseFetch(frames, {}) });
+    await expect(provider.chat(request)).rejects.toThrow("OpenAI stream error: overloaded");
+  });
+
   it("maps neutral history to OpenAI messages", () => {
     expect(toOpenAIMessages("sys", history)).toEqual([
       { role: "system", content: "sys" },
@@ -141,4 +153,18 @@ describe("OpenAICompatibleProvider", () => {
       { role: "tool", tool_call_id: "c1", content: '{"status":"paid"}' },
     ]);
   });
+});
+
+describe("time limit", () => {
+  it.each([AnthropicProvider, OpenAICompatibleProvider])("%o gives up on a model that never answers", async (Provider) => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => timeout(10));
+    const hangs = ((_url, init) =>
+      new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))) as typeof fetch;
+    try {
+      await expect(new Provider({ apiKey: "k", model: "m", fetch: hangs }).chat(request)).rejects.toThrow("timeout");
+    } finally {
+      spy.mockRestore();
+    }
+  }, 1000);
 });

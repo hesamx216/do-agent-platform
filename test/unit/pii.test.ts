@@ -20,6 +20,14 @@ describe("PiiVault.redact", () => {
     ["lowercase dk50 0040 0440 1162 43 too", "lowercase [IBAN_1] too"],
     ["ref CPR-010190-1234", "ref CPR-[CPR_1]"],
     ["call +45 22 33 44 55-ext", "call [PHONE_1]-ext"],
+    ["Skriv til søren@firma.dk", "Skriv til [EMAIL_1]"],
+    ["Skriv til kontakt@blåbær.dk", "Skriv til [EMAIL_1]"],
+    ["Skriv til kontakt@bla\u030Abær.dk", "Skriv til [EMAIL_1]"], // å as a + combining ring
+    [`${"a".repeat(65)}@acme.dk`, "a[EMAIL_1]"], // capped local part keeps long texts fast
+    ["Ring 22-33-44-55", "Ring [PHONE_1]"],
+    ["Ring 22.33.44.55.", "Ring [PHONE_1]."],
+    ["CPR 010190–1234 on file", "CPR [CPR_1] on file"], // en dash
+    ["CPR 010190 - 1234 on file", "CPR [CPR_1] on file"],
   ])("redacts %j", (input, expected) => {
     expect(new PiiVault().redact(input)).toBe(expected);
   });

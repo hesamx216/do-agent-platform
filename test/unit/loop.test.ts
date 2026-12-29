@@ -25,7 +25,7 @@ function scripted(...responses: Partial<ChatResponse>[]): LLMProvider & { reques
     async chat(req) {
       requests.push(structuredClone(req));
       const r = responses.shift() ?? { content: "done" };
-      return { content: r.content ?? "", toolCalls: r.toolCalls ?? [], stopReason: r.toolCalls?.length ? "tool_use" : "end_turn" };
+      return { content: r.content ?? "", toolCalls: r.toolCalls ?? [], stopReason: r.stopReason ?? (r.toolCalls?.length ? "tool_use" : "end_turn") };
     },
   };
 }
@@ -172,6 +172,52 @@ describe("AgentRunner", () => {
     expect(send.calls).toEqual([{ to: "jane@acme.dk" }]);
     expect(audit.events[0]?.args).toBe('{"to":"[EMAIL_1]"}');
     expect(out).toEqual({ status: "done", content: "Mailed jane@acme.dk" });
+  });
+
+  it("redacts PII in audited tool errors", async () => {
+    const mail = tool("email", { execute: async (input) => { throw new Error(`no mailbox ${String(input.to)}`); } });
+    const { agent, audit } = setup(scripted({ toolCalls: [{ id: "a", name: "email", input: { to: "[EMAIL_1]" } }] }), [mail]);
+    await agent.sendUserMessage("Email jane@acme.dk", ctx([]));
+    expect(audit.events[0]).toMatchObject({ decision: "error", detail: "no mailbox [EMAIL_1]" });
+  });
+
+  it("sends only the newest whole turns once the history is too long", async () => {
+    const provider = scripted({ content: "fine" });
+    const { agent, store } = setup(provider, []);
+    const big = "x".repeat(70_000);
+    for (const id of ["old", "mid", "new"]) {
+      store.append({ role: "user", content: id });
+      store.append({ role: "assistant", content: "", toolCalls: [{ id, name: "t", input: {} }] });
+      store.append({ role: "tool", toolCallId: id, name: "t", content: big });
+    }
+    await agent.sendUserMessage("latest", ctx([]));
+    const sent = provider.requests[0]!.messages;
+    expect(sent.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["mid", "new", "latest"]);
+    expect(sent[0]?.role).toBe("user");
+    expect(store.messages()[0]).toMatchObject({ content: "old" }); // trimmed for the model only, not deleted
+  });
+
+  it("always sends the current turn, even if it is too long on its own", async () => {
+    const provider = scripted({ content: "fine" });
+    const { agent } = setup(provider, []);
+    await agent.sendUserMessage("x".repeat(300_000), ctx([]));
+    expect(provider.requests[0]?.messages).toHaveLength(1);
+  });
+
+  it.each(["max_tokens", "other"] as const)("fails instead of accepting an unfinished answer (%s)", async (stopReason) => {
+    const send = tool("send");
+    const provider = scripted({ content: "You owe 48", toolCalls: [{ id: "a", name: "send", input: {} }], stopReason });
+    const { agent, store, events } = setup(provider, [send]);
+    await expect(agent.sendUserMessage("hi", ctx([]))).rejects.toThrow("before finishing");
+    expect(send.calls).toEqual([]);
+    expect(events.some((e) => e.type === "done")).toBe(false);
+    expect(store.messages()).toHaveLength(1);
+  });
+
+  it("does not store an empty answer", async () => {
+    const { agent, store } = setup(scripted({ content: "" }), []);
+    expect(await agent.sendUserMessage("hi", ctx([]))).toEqual({ status: "done", content: "" });
+    expect(store.messages()).toHaveLength(1);
   });
 
   it("closes dangling tool calls left by a crash", async () => {

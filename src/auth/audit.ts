@@ -9,7 +9,7 @@ export interface AuditEvent {
   tool: string;
   scope: string | null;
   decision: AuditDecision;
-  /** Arguments are redacted before logging so the audit trail does not become a PII store. */
+  /** Arguments and `detail` are redacted before logging so the audit trail does not become a PII store. */
   args: string;
   detail?: string;
 }

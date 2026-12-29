@@ -1,6 +1,6 @@
 import { assertOk, parseJsonObject, parseSse } from "./sse";
 import type { ChatMessage, ChatRequest, ChatResponse, LLMProvider, StopReason } from "./types";
-import { MAX_OUTPUT_TOKENS } from "./types";
+import { MAX_OUTPUT_TOKENS, MODEL_TIMEOUT_MS } from "./types";
 
 type OpenAIMessage =
   | { role: "system" | "user"; content: string }
@@ -27,6 +27,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     const doFetch = this.opts.fetch ?? fetch;
     const res = await doFetch(`${this.opts.baseUrl ?? "https://api.openai.com/v1"}/chat/completions`, {
       method: "POST",
+      signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
       headers: { "content-type": "application/json", authorization: `Bearer ${this.opts.apiKey}` },
       body: JSON.stringify({
         model: this.opts.model,
@@ -55,7 +56,9 @@ export class OpenAICompatibleProvider implements LLMProvider {
           };
           finish_reason?: string | null;
         }[];
+        error?: { message?: string };
       };
+      if (chunk.error) throw new Error(`OpenAI stream error: ${chunk.error.message ?? data}`);
       const choice = chunk.choices?.[0];
       if (!choice) continue;
       if (choice.delta?.content) {
@@ -72,7 +75,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       if (choice.finish_reason) {
         stopReason =
           choice.finish_reason === "tool_calls" ? "tool_use"
-          : choice.finish_reason === "stop" ? "end_turn"
+          : ["stop", "eos", "eos_token"].includes(choice.finish_reason) ? "end_turn" // some compatible servers send eos
           : choice.finish_reason === "length" ? "max_tokens"
           : "other";
       }
